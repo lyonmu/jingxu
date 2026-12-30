@@ -1,0 +1,90 @@
+import AppKit
+
+struct Display: Codable, Identifiable, Equatable, Sendable {
+  let id: String
+  let name: String
+  let width, height: Int
+
+  static func targets(_ selection: String, in displays: [Display]) -> [Display] {
+    switch selection {
+    case "main": Array(displays.prefix(1))
+    case "all": displays
+    default: displays.filter { $0.id == selection }
+    }
+  }
+}
+
+enum Outcome: String, Codable, Sendable {
+  case updated = "已更新"
+  case unchanged = "已相同"
+  case offline = "已断开"
+  case failed = "未更新"
+  case pending = "待确认"
+}
+
+@MainActor
+struct DesktopService {
+  var matches: (URL, Display) -> Bool?
+  var write: (URL, Display) throws -> Void
+
+  static func describe(_ screen: NSScreen) -> Display? {
+    guard
+      let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+      let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value)?.takeRetainedValue()
+    else { return nil }
+    let size = screen.convertRectToBacking(screen.frame).size
+    return Display(
+      id: CFUUIDCreateString(nil, uuid) as String, name: screen.localizedName,
+      width: Int(size.width), height: Int(size.height))
+  }
+
+  static var displays: [Display] { NSScreen.screens.compactMap(describe) }
+  static func screen(_ display: Display) -> NSScreen? {
+    NSScreen.screens.first { describe($0) == display }
+  }
+  static let live = DesktopService(
+    matches: { url, display in
+      guard let screen = screen(display) else { return nil }
+      let workspace = NSWorkspace.shared
+      let settings = workspace.desktopImageOptions(for: screen)
+      return workspace.desktopImageURL(for: screen)?.resolvingSymlinksInPath()
+        == url.resolvingSymlinksInPath()
+        && (settings?[.imageScaling] as? NSNumber)?.uintValue
+          == NSImageScaling.scaleProportionallyUpOrDown.rawValue
+        && settings?[.allowClipping] as? Bool == true
+    },
+    write: { url, display in
+      guard let screen = screen(display) else { throw CocoaError(.fileNoSuchFile) }
+      try NSWorkspace.shared.setDesktopImageURL(
+        url, for: screen,
+        options: [
+          .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue, .allowClipping: true,
+        ])
+    })
+
+  func apply(_ file: URL, to displays: [Display]) async -> [String: Outcome] {
+    var results: [String: Outcome] = [:]
+    for display in displays {
+      guard let same = matches(file, display) else {
+        results[display.id] = .offline
+        continue
+      }
+      if same {
+        results[display.id] = .unchanged
+        continue
+      }
+      do {
+        try write(file, display)
+        results[display.id] = matches(file, display) == true ? .updated : .pending
+      } catch { results[display.id] = .failed }
+    }
+    if results.values.contains(.pending) {
+      try? await Task.sleep(for: .milliseconds(450))
+      for display in displays
+      where results[display.id] == .pending && matches(file, display) == true {
+        results[display.id] = .updated
+      }
+    }
+    return results
+  }
+}
