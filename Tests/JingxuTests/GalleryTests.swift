@@ -60,10 +60,8 @@ func firstOnlineWallpaper() async throws {
   let coordinator = RotationCoordinator(store: store)
   let screens = [Display(id: "test", name: "test", width: 3420, height: 2224)]
   let prefs = Preferences()
-  let first = try await coordinator.choose(
-    prefs: prefs, displays: screens, preview: true, current: nil, history: [])
-  #expect(first.file == nil)
-  let prepared = try await coordinator.prepare(first.photo, prefs: prefs, displays: screens)
+  let batch = try await coordinator.plan(prefs: prefs, displays: screens, current: nil, history: [])
+  let prepared = try #require(batch["test"])
   #expect(prepared.photo.digest != nil)
   #expect(try await store.originals().count == 1)
 }

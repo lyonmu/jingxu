@@ -106,7 +106,13 @@ struct GalleryView: View {
         Entry(photo: $0.photo, date: $0.date, trigger: "收藏", displays: [])
       }
     }
-    return model.history.reversed()
+    return model.history.reversed().flatMap { entry in
+      entry.appliedPhotos.map { photo in
+        var item = entry
+        item.photo = photo
+        return item
+      }
+    }
   }
   var body: some View {
     VStack(spacing: 16) {
@@ -120,7 +126,9 @@ struct GalleryView: View {
               ForEach(model.assets) { asset in
                 Button {
                   chosen = asset
-                  selected = model.history.last { $0.photo.digest == asset.id }?.photo
+                  selected = model.history.reversed().lazy.flatMap(\.appliedPhotos).first {
+                    $0.digest == asset.id
+                  }
                   image = nil
                 } label: {
                   VStack {
@@ -132,7 +140,8 @@ struct GalleryView: View {
             } else {
               ForEach(groups, id: \.day) { group in
                 Section {
-                  ForEach(group.entries, id: \.date) { entry in
+                  ForEach(group.entries.indices, id: \.self) { index in
+                    let entry = group.entries[index]
                     Button {
                       if selected?.id != entry.photo.id { image = nil }
                       selected = entry.photo

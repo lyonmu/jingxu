@@ -4,13 +4,16 @@ struct Display: Codable, Identifiable, Equatable, Sendable {
   let id: String
   let name: String
   let width, height: Int
+}
 
-  static func targets(_ selection: String, in displays: [Display]) -> [Display] {
-    switch selection {
-    case "main": Array(displays.prefix(1))
-    case "all": displays
-    default: displays.filter { $0.id == selection }
-    }
+enum DisplayMode: String, Codable, CaseIterable, Sendable {
+  case independent, shared
+  var label: String { self == .independent ? "多屏壁纸独立" : "多屏壁纸一致" }
+
+  init(from decoder: Decoder) throws {
+    let value = try decoder.singleValueContainer().decode(String.self)
+    // 旧版保存的是主屏、全部或 UUID，升级后统一采用新的独立模式。
+    self = Self(rawValue: value) ?? .independent
   }
 }
 
@@ -69,9 +72,13 @@ struct DesktopService {
         ])
     })
 
-  func apply(_ file: URL, to displays: [Display]) async -> [String: Outcome] {
+  func apply(_ files: [String: URL], to displays: [Display]) async -> [String: Outcome] {
     var results: [String: Outcome] = [:]
     for display in displays {
+      guard let file = files[display.id] else {
+        results[display.id] = .failed
+        continue
+      }
       guard let same = matches(file, display) else {
         results[display.id] = .offline
         continue
@@ -90,7 +97,8 @@ struct DesktopService {
       guard results.values.contains(.submitted) else { break }
       try? await Task.sleep(for: delay)
       for display in displays
-      where results[display.id] == .submitted && matches(file, display) == true {
+      where results[display.id] == .submitted {
+        guard let file = files[display.id], matches(file, display) == true else { continue }
         results[display.id] = .updated
       }
     }

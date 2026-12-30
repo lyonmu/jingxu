@@ -10,16 +10,13 @@ struct Panel: View {
   @ObservedObject var model: AppModel
   @State private var page: PanelPage?
   @State private var detail = false
-  @State private var previewScreen = ""
   @State private var opener = "settings"
   @FocusState private var focus: String?
 
-  private var displayName: String {
-    switch model.prefs.target {
-    case "main": "主显示器"
-    case "all": "全部显示器"
-    default: model.targets.first?.name ?? "显示器已断开"
-    }
+  private var panelHeight: CGFloat {
+    min(
+      model.current == nil && page == nil ? 504 : 560,
+      (NSScreen.main?.visibleFrame.height ?? 700) - 48)
   }
   private var summary: String {
     let online = model.activePrefs.ready.filter { $0 != .local }.count
@@ -57,7 +54,9 @@ struct Panel: View {
               item == section ? .isSelected : [])
           }
         }
-        ScrollView { PreferencesView(model: model, page: section).padding(.vertical, 4) }.id(
+        ScrollView(showsIndicators: false) {
+          PreferencesView(model: model, page: section).padding(.vertical, 4)
+        }.id(
           section)
       } else if detail, let photo = model.photo {
         HStack {
@@ -70,18 +69,24 @@ struct Panel: View {
           PhotoDetail(photo: photo)
         }
       } else {
-        ScrollView { home }
+        if panelHeight < (model.current == nil ? 430 : 510) {
+          ScrollView(showsIndicators: false) { home }
+        } else {
+          home
+        }
       }
     }.buttonStyle(ActionStyle()).padding(16)
-      .frame(width: 344, height: min(580, (NSScreen.main?.visibleFrame.height ?? 700) - 48))
+      .frame(width: 344, height: panelHeight)
   }
   private var home: some View {
-    VStack(spacing: 10) {
+    VStack(spacing: 8) {
       HStack {
         Text("景序").font(.system(size: 17, weight: .semibold))
         Spacer()
         if model.busy { ProgressView().controlSize(.small) }
-        Button(displayName + " ›") { open(.displays, from: "target") }.buttonStyle(.plain).focused(
+        Button(model.prefs.target.label + " ›") { open(.displays, from: "target") }.buttonStyle(
+          .plain
+        ).focused(
           $focus, equals: "target"
         ).lineLimit(1)
         Button {
@@ -90,15 +95,18 @@ struct Panel: View {
           Label("设置", systemImage: "gearshape")
         }.focused($focus, equals: "settings")
       }
-      Artwork(
-        data: model.preview,
-        display: model.targets.first { $0.id == previewScreen } ?? model.targets.first
-      )
-      .frame(height: 176).accessibilityLabel(model.photo?.title ?? "景序风景插画")
-      if model.targets.count > 1 {
-        Picker("预览裁切", selection: $previewScreen) {
-          Text("主显示器").tag("")
-          ForEach(model.targets.dropFirst()) { d in Text(d.name).tag(d.id) }
+      Artwork(data: model.preview, display: model.displayed)
+        .frame(minHeight: 48, maxHeight: 176).layoutPriority(-1)
+        .accessibilityLabel(model.photo?.title ?? "景序风景插画")
+      if let current = model.current, current.byDisplay != nil, current.appliedPhotos.count > 1 {
+        Picker(
+          "当前壁纸",
+          selection: Binding(get: { model.displayed?.id ?? "" }, set: { model.displayID = $0 })
+        ) {
+          ForEach(current.displays.filter { current.results[$0.id]?.accepted == true }) { screen in
+            let number = (current.displays.firstIndex(of: screen) ?? 0) + 1
+            Text("\(number) · " + screen.name).tag(screen.id)
+          }
         }
       }
       if let photo = model.photo {
@@ -117,33 +125,22 @@ struct Panel: View {
         }.font(.caption).foregroundStyle(Palette.muted)
       }
       if model.current == nil {
-        if model.candidate == nil {
-          Text("先选一张喜欢的风景").font(.headline)
-          Text(sourceHint(model.activePrefs)).font(.caption).foregroundStyle(Palette.muted)
-            .fixedSize(
-              horizontal: false, vertical: true)
-        }
-        HStack {
-          if let candidate = model.candidate {
-            Button("换一张") { model.rotate(previewOnly: true) }
-            Button(model.scheduler.frequency == .manual ? "设为壁纸" : "设为壁纸并开始") {
-              model.rotate(selected: candidate)
-            }.buttonStyle(ActionStyle(primary: true))
-          } else {
-            Button {
-              model.rotate(previewOnly: true)
-            } label: {
-              Text("预览一张").frame(maxWidth: .infinity)
-            }.buttonStyle(ActionStyle(primary: true))
-          }
-        }.disabled(unavailable)
+        Text(sourceHint(model.activePrefs)).font(.caption).foregroundStyle(Palette.muted)
+          .fixedSize(horizontal: false, vertical: true)
+        Button {
+          model.rotate()
+        } label: {
+          Text(model.busy ? "正在随机选图…" : model.scheduler.frequency == .manual ? "随机换一张" : "开始随机更换")
+            .frame(maxWidth: .infinity)
+        }.buttonStyle(ActionStyle(primary: true)).keyboardShortcut("n", modifiers: []).disabled(
+          unavailable)
       } else {
         HStack {
           Button("上一张") { model.move(-1) }.disabled(unavailable || (model.position ?? 0) < 1)
           Button("下一张") { model.move(1) }.buttonStyle(ActionStyle(primary: true)).disabled(
             unavailable)
           Spacer()
-          if let photo = model.current?.photo {
+          if let photo = model.photo {
             Button(model.favorites.contains { $0.photo.id == photo.id } ? "已收藏" : "收藏") {
               model.toggleFavorite(photo)
             }
@@ -151,7 +148,10 @@ struct Panel: View {
           }
         }
         HStack {
-          Text("上次由景序设置").font(.caption).foregroundStyle(Palette.muted)
+          if let current = model.current {
+            Text("上次换图 " + current.date.formatted(date: .omitted, time: .shortened)).font(.caption)
+              .foregroundStyle(Palette.muted)
+          }
           Spacer()
           Button("立即换一张  N") { model.rotate() }.buttonStyle(.plain).foregroundStyle(Palette.accent)
             .keyboardShortcut("n", modifiers: []).disabled(unavailable)
@@ -186,11 +186,13 @@ struct Panel: View {
           .foregroundStyle(Palette.accent)
       }
       if !model.message.isEmpty {
-        Text(model.message).font(.caption).foregroundStyle(Palette.muted).fixedSize(
-          horizontal: false, vertical: true
-        ).frame(maxWidth: .infinity, alignment: .leading)
+        HStack {
+          Text(model.message).font(.caption).foregroundStyle(Palette.muted)
+            .lineLimit(2).help(model.message).frame(maxWidth: .infinity, alignment: .leading)
+          if model.canRetry { Button("重试失败屏幕") { model.retryFailed() }.disabled(unavailable) }
+        }
       }
-      if model.canRetry { Button("仅重试失败屏幕") { model.retryFailed() }.disabled(unavailable) }
+      Spacer(minLength: 0).layoutPriority(-2)
       Divider()
       HStack {
         Button("历史") { model.gallery(.history) }
@@ -205,6 +207,7 @@ struct Panel: View {
 
 struct ScheduleView: View {
   @ObservedObject var model: AppModel
+  var inSettings = false
   var body: some View {
     HStack {
       Text("自动更换")
@@ -213,16 +216,17 @@ struct ScheduleView: View {
         ForEach(Frequency.allCases, id: \.self) { value in Text(value.rawValue).tag(value) }
       }.labelsHidden().fixedSize()
     }
-    HStack {
-      Text(model.nextText).monospacedDigit()
-      Spacer()
-      Button(model.scheduler.paused ? "恢复" : "暂停") { model.pause() }.disabled(
-        model.scheduler.frequency == .manual || !model.scheduler.started)
+    if model.scheduler.started && model.scheduler.frequency != .manual {
+      HStack {
+        Text(model.nextText).monospacedDigit()
+        Spacer()
+        Button(model.scheduler.paused ? "恢复" : "暂停") { model.pause() }
+      }
     }
-    if model.scheduler.frequency == .m15
+    if inSettings && model.scheduler.frequency == .m15
       && model.activePrefs.ready.contains(where: { $0 != .local })
     {
-      Text("每天最多 96 次，按每张 5 MiB 约 480 MiB。已应用原图保留在本机。").font(.caption).foregroundStyle(
+      Text("每天最多 96 轮。每张按 5 MiB 估算，每天每屏约 480 MiB，多屏一致时只取一份。").font(.caption).foregroundStyle(
         Palette.muted
       ).fixedSize(horizontal: false, vertical: true)
     }

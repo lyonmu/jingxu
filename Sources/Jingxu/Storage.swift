@@ -2,11 +2,24 @@ import Foundation
 
 struct Entry: Codable, Identifiable, Sendable {
   var id = UUID()
-  let photo: Photo
+  var photo: Photo
   var date = Date()
   var trigger: String
   var displays: [Display]
   var results: [String: Outcome] = [:]
+  // 一轮仍然只有一个历史游标。共享壁纸和旧版记录只需要 photo。
+  var byDisplay: [String: Photo]?
+  func assigned(to display: Display) -> Photo? {
+    if let byDisplay { return byDisplay[display.id] }
+    return photo
+  }
+  var appliedPhotos: [Photo] {
+    guard byDisplay != nil else { return [photo] }
+    return displays.compactMap { d in
+      guard results[d.id]?.accepted == true else { return nil }
+      return assigned(to: d)
+    }
+  }
   var failed: [Display] {
     displays.filter { results[$0.id] == .failed || results[$0.id] == .offline }
   }

@@ -32,6 +32,7 @@ enum Topic: String, Codable, CaseIterable, Sendable {
 
 enum Problem: String, LocalizedError {
   case invalid = "照片格式、尺寸或内容校验未通过。"
+  case insufficient = "不同屏幕需要不同照片，请增加合适的图片或改用多屏壁纸一致。"
   case empty = "没有更多合适的照片，请调整主题、图源或显示器。"
   case unavailable = "无法访问所选目录，请重新授权或更换目录。"
   case offline = "目标显示器已断开，请检查连接。"
@@ -61,6 +62,7 @@ struct Photo: Codable, Identifiable, Sendable {
   var filter: String?
   var credit: String?
   var previewKey: String?
+  var identities: Set<String> { Set([id, version, digest].compactMap { $0 }) }
   var attribution: String {
     if source == .local { return "本地图片 · " + title }
     return [
@@ -105,7 +107,7 @@ struct Preferences: Codable, Sendable {
   var local, export, cache: Folder?
   var topics: [Topic] = [.landscapes]
   var query = ""
-  var target = "main"
+  var target: DisplayMode = .independent
   var budgetGiB = 2
   var ready: [Source] {
     Source.allCases.filter {

@@ -133,7 +133,7 @@ struct PreferencesView: View {
       if model.localUnavailable { caption(Problem.unavailable.rawValue) }
       caption(sourceHint(model.activePrefs))
       Divider()
-      ScheduleView(model: model)
+      ScheduleView(model: model, inSettings: true)
       Divider()
       switchRow(
         "登录时启动景序",
@@ -159,20 +159,29 @@ struct PreferencesView: View {
   }
   private var displays: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("更换壁纸的屏幕").font(.headline)
-      Picker(
-        "目标屏幕",
-        selection: Binding(
-          get: { prefs.target }, set: { value in model.configure { $0.target = value } })
-      ) {
-        Text("主显示器").tag("main")
-        ForEach(model.screens) { d in Text("\(d.name) · \(d.width) × \(d.height)").tag(d.id) }
-        if model.targets.isEmpty && prefs.target != "main" && prefs.target != "all" {
-          Text("所选显示器已断开").tag(prefs.target)
-        }
-        Text("全部已连接显示器").tag("all")
-      }.pickerStyle(.radioGroup).labelsHidden()
-      caption("下次换图时生效。所有选中屏幕使用同一张照片，仅更新当前可见桌面。指定屏幕断开时不会转写其他屏幕。")
+      Text("多屏壁纸").font(.headline)
+      ForEach(DisplayMode.allCases, id: \.self) { mode in
+        let selected = prefs.target == mode
+        Button {
+          model.configure { $0.target = mode }
+        } label: {
+          HStack(spacing: 10) {
+            Image(systemName: selected ? "largecircle.fill.circle" : "circle").foregroundStyle(
+              selected ? Palette.accent : Palette.muted)
+            VStack(alignment: .leading, spacing: 5) {
+              Text(mode.label).fontWeight(.semibold)
+              Text(mode == .independent ? "每块屏幕随机使用不同的照片。" : "所有屏幕使用同一张随机照片。")
+                .font(.caption).foregroundStyle(Palette.muted)
+            }
+            Spacer()
+          }.padding(12).background(
+            selected ? Palette.soft : Palette.surface, in: RoundedRectangle(cornerRadius: 10)
+          ).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+      }
+      Divider()
+      caption("已连接 \(model.screens.count) 块屏幕。设置从下次换图开始生效。")
+      if model.screens.count == 1 { caption("连接更多屏幕后即可看到多屏效果。") }
     }
   }
   private var storage: some View {

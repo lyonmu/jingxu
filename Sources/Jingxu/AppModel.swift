@@ -11,7 +11,7 @@ final class AppModel: ObservableObject {
   @Published private(set) var favorites: [Favorite] = []
   @Published private(set) var screens: [Display] = []
   @Published private(set) var current: Entry?
-  @Published private(set) var candidate: Photo?
+  @Published var displayID = "" { didSet { if oldValue != displayID { restorePreview() } } }
   @Published private(set) var preview: Data?
   @Published private(set) var busy = false
   @Published private(set) var blocked = false
@@ -40,16 +40,20 @@ final class AppModel: ObservableObject {
   private var partial: Entry?
   private let log = Logger(subsystem: "com.lyonmu.Jingxu", category: "Rotation")
 
-  var targets: [Display] { Display.targets(prefs.target, in: screens) }
+  var displayed: Display? {
+    guard let current else { return nil }
+    let available = current.displays.filter { current.results[$0.id]?.accepted == true }
+    return available.first { $0.id == displayID } ?? available.first
+  }
   var position: Int? { history.firstIndex { $0.id == current?.id } }
-  var photo: Photo? { candidate ?? current?.photo }
+  var photo: Photo? { displayed.flatMap { current?.assigned(to: $0) } ?? current?.photo }
   var ready: Bool { !activePrefs.ready.isEmpty }
   var canRetry: Bool { partial != nil }
   var nextText: String {
     if !ready { return "等待可用图源" }
     if scheduler.frequency == .manual { return "手动更换" }
     if scheduler.paused { return "已暂停自动更换" }
-    guard let due = scheduler.next else { return "首次应用后开始" }
+    guard let due = scheduler.next else { return "尚未开始" }
     return "下次 "
       + due.formatted(
         date: Calendar.current.isDateInToday(due) ? .omitted : .abbreviated, time: .shortened)
@@ -107,10 +111,6 @@ final class AppModel: ObservableObject {
     validateLocal()
     if old != localUnavailable {
       cancelPending()
-      if localUnavailable && candidate?.source == .local {
-        candidate = nil
-        restorePreview()
-      }
       if !localUnavailable { message = "本地目录已恢复。" }
     }
     if wasReady != ready { scheduler.reset(now: Date(), ready: ready) }
@@ -163,9 +163,7 @@ final class AppModel: ObservableObject {
     }
     validateLocal()
     cancelPending()
-    candidate = nil
     partial = nil
-    restorePreview()
     Task {
       do { try await coordinator.pool.reset() } catch { message = error.localizedDescription }
     }
@@ -228,15 +226,18 @@ final class AppModel: ObservableObject {
     }
   }
   private func recover(_ pending: Entry) throws {
-    let url = try store.file(pending.photo.digest)
     var entry = pending
-    for display in entry.displays where desktop.matches(url, display) == true {
+    for display in entry.displays {
+      let url = try store.file(entry.assigned(to: display)?.digest)
+      guard desktop.matches(url, display) == true else { continue }
       if entry.results[display.id] != .unchanged { entry.results[display.id] = .updated }
     }
     if entry.results.values.contains(.updated) { try commit(entry) }
     try library.finishPending()
   }
-  private func commit(_ entry: Entry) throws {
+  private func commit(_ record: Entry) throws {
+    var entry = record
+    if let first = record.appliedPhotos.first { entry.photo = first }
     var list = history
     if entry.trigger == "回看" {
       try library.save(entry, key: "current")
@@ -254,15 +255,11 @@ final class AppModel: ObservableObject {
     current = entry
   }
   func restorePreview() {
-    let entry = current
-    if entry == nil {
-      preview = nil
-      return
-    }
+    preview = nil
+    guard let shown = photo else { return }
     Task {
-      guard let entry else { return }
-      let data = await thumbnail(entry.photo)
-      if current?.id == entry.id && candidate == nil { preview = data }
+      let data = await thumbnail(shown)
+      if photo?.digest == shown.digest { preview = data }
     }
   }
   func thumbnail(_ photo: Photo) async -> Data? {
@@ -285,13 +282,13 @@ final class AppModel: ObservableObject {
     rotate(entry: partial, retrying: true)
   }
   func rotate(
-    previewOnly: Bool = false, selected: Photo? = nil, entry: Entry? = nil, retrying: Bool = false,
+    selected: Photo? = nil, entry: Entry? = nil, retrying: Bool = false,
     automatic: Bool = false, attempt: Int = 0
   ) {
     guard !busy, !blocked, !migrating, ready else { return }
     guard !automatic || (scheduler.started && !scheduler.paused && scheduler.frequency != .manual)
     else { return }
-    let displays = retrying ? entry?.failed ?? [] : targets
+    let displays = retrying ? entry?.failed ?? [] : screens
     guard !displays.isEmpty else {
       message = Problem.offline.rawValue
       return
@@ -313,45 +310,44 @@ final class AppModel: ObservableObject {
         log.info("完成请求，耗时 \(Date().timeIntervalSince(started),privacy:.public) 秒")
       }
       do {
-        let selection: Selection
-        if let known = entry?.photo ?? selected {
-          selection = try await coordinator.prepare(known, prefs: prefs, displays: displays)
-        } else {
-          selection = try await coordinator.choose(
-            prefs: prefs, displays: displays, preview: previewOnly, current: photo, history: history
-          )
-        }
+        let plan = try await coordinator.plan(
+          prefs: prefs, displays: displays, current: current, history: history, selected: selected,
+          entry: entry, retrying: retrying)
         try Task.checkCancellation()
-        guard retrying || targets == displays else { throw Problem.offline }
-        if previewOnly {
-          candidate = selection.photo
-          preview = selection.preview
-          message = selection.message ?? "预览不会修改桌面。"
-          return
-        }
-        guard let url = selection.file else { throw Problem.missing }
+        guard retrying || screens == displays, let first = displays.first,
+          let selection = plan[first.id]
+        else { throw Problem.offline }
+        let files = plan.mapValues(\.file)
         var record =
           entry
           ?? Entry(photo: selection.photo, trigger: automatic ? "计划" : "手动", displays: displays)
-        if entry != nil && !retrying {
-          record.trigger = "回看"
+        if !retrying {
+          if entry != nil { record.trigger = "回看" }
+          record.photo = selection.photo
           record.displays = displays
           record.results = [:]
+          record.byDisplay =
+            prefs.target == .independent && displays.count > 1 ? plan.mapValues(\.photo) : nil
         }
-        for display in displays where desktop.matches(url, display) == true {
-          record.results[display.id] = .unchanged
+        for display in displays {
+          if let url = files[display.id], desktop.matches(url, display) == true {
+            record.results[display.id] = .unchanged
+          }
         }
         try library.save(record, key: "pending")
         writing = true
-        let results = await desktop.apply(url, to: displays)
+        let results = await desktop.apply(files, to: displays)
         record.results.merge(results) { _, new in new }
         do {
           if results.values.contains(.updated) || results.values.contains(.submitted)
             || (current == nil && results.values.contains(.unchanged))
           {
             try commit(record)
-            candidate = nil
-            preview = selection.preview
+            if let displayed, let updated = plan[displayed.id] {
+              preview = updated.preview
+            } else {
+              restorePreview()
+            }
             scheduler.started = true
             if !automatic && !retrying || scheduler.next == nil {
               scheduler.reset(now: Date(), ready: ready)
@@ -363,10 +359,14 @@ final class AppModel: ObservableObject {
           return
         }
         partial = record.failed.isEmpty ? nil : record
-        let status = record.displays.map {
+        let status = record.displays.filter {
+          record.results[$0.id] != .updated && record.results[$0.id] != .unchanged
+        }.map {
           $0.name + "：" + (record.results[$0.id]?.rawValue ?? "未确认")
         }.joined(separator: "，")
-        message = [status, selection.message].compactMap { $0 }.joined(separator: "\n")
+        message = [status, plan.values.compactMap(\.message).first].compactMap { $0 }.filter {
+          !$0.isEmpty
+        }.joined(separator: "\n")
       } catch {
         if Task.isCancelled { return }
         log.error("请求失败：\(String(describing:type(of:error)),privacy:.public)")
@@ -461,7 +461,9 @@ final class AppModel: ObservableObject {
     }
   }
   func canRemove(_ asset: Asset) -> Bool {
-    guard asset.id != current?.photo.digest else { return false }
+    guard current?.appliedPhotos.contains(where: { $0.digest == asset.id }) != true else {
+      return false
+    }
     return !NSScreen.screens.contains {
       NSWorkspace.shared.desktopImageURL(for: $0)?.resolvingSymlinksInPath()
         == asset.url.resolvingSymlinksInPath()

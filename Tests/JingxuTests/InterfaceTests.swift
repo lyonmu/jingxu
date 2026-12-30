@@ -16,9 +16,23 @@ final class InterfaceTests: XCTestCase {
     let model = AppModel(
       defaults: defaults, root: root,
       displays: [Display(id: "one", name: "内建", width: 1920, height: 1080)])
+    let second = Display(id: "two", name: "外接显示器", width: 2560, height: 1600)
+    let displays = model.screens + [second]
+    let first = Photo(
+      id: "1", source: .local, title: "山间晨光与海岸线的长标题测试.jpg", width: 3000, height: 2000)
+    let other = Photo(id: "2", source: .local, title: "林间暮色.jpg", width: 3000, height: 2000)
+    let entry = Entry(
+      photo: first, trigger: "手动", displays: displays, results: ["one": .updated, "two": .updated],
+      byDisplay: ["one": first, "two": other])
+    try LibraryStore(root: root).save(entry, key: "current")
+    let running = AppModel(defaults: defaults, root: root, displays: displays)
+    running.frequency(.m15)
+    running.message = "内建视网膜显示器：已提交，系统回读延迟"
     for mode in [ColorScheme.light, .dark] {
       try render(
-        Panel(model: model), name: "Panel", size: NSSize(width: 344, height: 580), mode: mode)
+        Panel(model: running), name: "Running", size: NSSize(width: 344, height: 560), mode: mode)
+      try render(
+        Panel(model: model), name: "Panel", size: NSSize(width: 344, height: 504), mode: mode)
       for page in PanelPage.allCases {
         try render(
           PreferencesView(model: model, page: page).buttonStyle(ActionStyle()).padding(16),

@@ -5,12 +5,14 @@ import UniformTypeIdentifiers
 
 @testable import Jingxu
 
-func sampleJPEG() throws -> Data {
+func sampleJPEG(shade: CGFloat = 0) throws -> Data {
   let buffer = NSMutableData()
   let context = try #require(
     CGContext(
       data: nil, width: 48, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+  context.setFillColor(gray: shade, alpha: 1)
+  context.fill(CGRect(x: 0, y: 0, width: 48, height: 32))
   let dest = try #require(
     CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil))
   CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
