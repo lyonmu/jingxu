@@ -72,7 +72,12 @@ struct LibraryStore {
   }
   func saveMonth(_ entries: [Entry], date: Date) throws {
     let key = month(date)
-    try save(entries.filter { month($0.date) == key }, key: key)
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    guard let interval = calendar.dateInterval(of: .month, for: date) else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    try save(entries.filter { $0.date >= interval.start && $0.date < interval.end }, key: key)
   }
   mutating func history(now: Date = Date()) throws -> [Entry] {
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -111,11 +116,12 @@ struct Cache {
     manifest = Manifest(owner: owner)
     if fm.fileExists(atPath: directory.path) {
       guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
-        try index.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]).isSymbolicLink
-          == false
+        try index.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
       else { throw Problem.cache }
-      let saved = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: index))
-      guard saved.owner == owner, saved.items.keys.allSatisfy({ $0.validDigest }) else {
+      let saved = try JSONDecoder().decode(Manifest.self, from: JPEG.read(index))
+      guard saved.owner == owner,
+        saved.items.allSatisfy({ $0.key.validDigest && (1...JPEG.limit).contains($0.value.size) })
+      else {
         throw Problem.cache
       }
       manifest = saved
@@ -138,18 +144,20 @@ struct Cache {
   }
   mutating func put(_ data: Data, limit: Int = 500 * 1024 * 1024) throws {
     let key = JPEG.hash(data)
-    if !fm.fileExists(atPath: file(key).path) {
+    if fm.fileExists(atPath: file(key).path) {
+      guard manifest.items[key] != nil else { throw Problem.cache }
+    } else {
       try data.write(to: file(key), options: .withoutOverwriting)
     }
     guard try JPEG.hash(JPEG.read(file(key))) == key else { throw Problem.cache }
     manifest.items[key] = Item(size: data.count, accessed: Date())
-    try persist()
     var used = size
     for (old, item) in manifest.items.sorted(by: { $0.value.accessed < $1.value.accessed }) {
       if used <= limit { break }
       try remove(old)
       used -= item.size
     }
+    try persist()
   }
   private mutating func remove(_ key: String) throws {
     let url = file(key)
@@ -158,13 +166,23 @@ struct Cache {
       try fm.removeItem(at: url)
     }
     manifest.items[key] = nil
-    try persist()
   }
   mutating func clear() throws {
     for key in Array(manifest.items.keys) { try remove(key) }
+    try persist()
   }
   func copy(to other: inout Cache) throws {
+    let old = directory.resolvingSymlinksInPath().standardizedFileURL.path
+    let new = other.directory.resolvingSymlinksInPath().standardizedFileURL.path
+    guard old != new, !new.hasPrefix(old + "/"), !old.hasPrefix(new + "/") else {
+      throw Problem.cache
+    }
+    guard
+      (try other.directory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        .volumeAvailableCapacity ?? 0) >= size
+    else { throw CocoaError(.fileWriteOutOfSpace) }
     for key in manifest.items.keys {
+      guard fm.fileExists(atPath: file(key).path) else { continue }
       let data = try JPEG.read(file(key))
       guard JPEG.hash(data) == key else { throw Problem.cache }
       try other.put(data, limit: Int.max)

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -129,17 +130,15 @@ struct JPEG: Sendable {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }
   static func read(_ url: URL) throws -> Data {
-    let values = try url.resourceValues(forKeys: [
-      .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey,
-    ])
-    guard values.isSymbolicLink == false, values.isRegularFile == true, let size = values.fileSize,
-      size <= limit
-    else { throw Problem.invalid }
-    let file = try FileHandle(forReadingFrom: url)
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { throw Problem.invalid }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? file.close() }
-    guard let data = try file.read(upToCount: limit + 1), data.count == size else {
-      throw Problem.invalid
-    }
+    var info = stat()
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+      info.st_size > 0, info.st_size <= limit,
+      let data = try file.read(upToCount: limit + 1), data.count == info.st_size
+    else { throw Problem.invalid }
     return data
   }
   init(_ data: Data, expected: Photo? = nil) throws {
@@ -187,7 +186,11 @@ struct JPEG: Sendable {
 
 enum LocalPhotoSource {
   static func files(_ directory: URL) throws -> [URL] {
-    try FileManager.default.contentsOfDirectory(
+    guard
+      !FileManager.default.fileExists(
+        atPath: directory.appendingPathComponent(".jingxu-v1.json").path)
+    else { throw Problem.unavailable }
+    return try FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey],
       options: .skipsHiddenFiles
     ).filter {
