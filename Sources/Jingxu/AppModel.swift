@@ -346,7 +346,9 @@ final class AppModel: ObservableObject {
         let results = await desktop.apply(url, to: displays)
         record.results.merge(results) { _, new in new }
         do {
-          if results.values.contains(.updated) {
+          if results.values.contains(.updated) || results.values.contains(.submitted)
+            || (current == nil && results.values.contains(.unchanged))
+          {
             try commit(record)
             candidate = nil
             preview = selection.preview

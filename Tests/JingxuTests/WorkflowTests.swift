@@ -143,3 +143,30 @@ private func idle(_ model: AppModel) async throws {
   model.configure { $0.sources = [.commons] }
   #expect(model.scheduler.next != nil)
 }
+
+@MainActor @Test func acceptedWriteStartsTimerDespiteStaleReadback() async throws {
+  let id = UUID().uuidString
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+  let defaults = try #require(UserDefaults(suiteName: id))
+  defer {
+    defaults.removePersistentDomain(forName: id)
+    try? FileManager.default.removeItem(at: root)
+  }
+  var count = 0
+  let desktop = DesktopService(
+    matches: { _, _ in false }, write: { _, _ in count += 1 }, readbackDelays: [.zero])
+  let model = AppModel(
+    defaults: defaults, root: root, desktop: desktop,
+    displays: [Display(id: "one", name: "one", width: 10, height: 10)])
+  let jpeg = try JPEG(sampleJPEG())
+  _ = try await model.store.publish(jpeg, budget: 100000)
+  model.frequency(.m15)
+  model.rotate(
+    selected: Photo(
+      id: "a", source: .local, title: "a.jpg", width: 48, height: 32, digest: jpeg.digest))
+  try await idle(model)
+  #expect(count == 1 && model.current?.results["one"] == .submitted)
+  #expect(model.scheduler.started && model.scheduler.next != nil)
+  model.pause()
+  #expect(model.scheduler.paused && model.scheduler.next == nil)
+}

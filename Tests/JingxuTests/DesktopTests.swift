@@ -21,3 +21,17 @@ import Testing
   #expect(repeated["a"] == .unchanged)
   #expect(written == ["a"])
 }
+
+@MainActor @Test func readbackCanLagBehindWrite() async {
+  let display = Display(id: "one", name: "screen", width: 100, height: 100)
+  var reads = 0
+  var writes = 0
+  let service = DesktopService(
+    matches: { _, _ in
+      reads += 1
+      return reads >= 5
+    }, write: { _, _ in writes += 1 }, readbackDelays: [.zero, .zero, .zero])
+  let outcome = await service.apply(URL(fileURLWithPath: "/example.jpg"), to: [display])
+  #expect(outcome["one"] == .updated)
+  #expect(writes == 1 && reads == 5)
+}

@@ -19,13 +19,20 @@ enum Outcome: String, Codable, Sendable {
   case unchanged = "已相同"
   case offline = "已断开"
   case failed = "未更新"
-  case pending = "待确认"
+  case pending = "待确认"  // 兼容旧版历史记录
+  case submitted = "已提交，系统回读延迟"
+
+  var accepted: Bool { self == .updated || self == .submitted || self == .unchanged }
 }
 
 @MainActor
 struct DesktopService {
   var matches: (URL, Display) -> Bool?
   var write: (URL, Display) throws -> Void
+
+  var readbackDelays: [Duration] = [
+    .milliseconds(200), .milliseconds(500), .seconds(1), .seconds(2),
+  ]
 
   static func describe(_ screen: NSScreen) -> Display? {
     guard
@@ -47,8 +54,8 @@ struct DesktopService {
       guard let screen = screen(display) else { return nil }
       let workspace = NSWorkspace.shared
       let settings = workspace.desktopImageOptions(for: screen)
-      return workspace.desktopImageURL(for: screen)?.resolvingSymlinksInPath()
-        == url.resolvingSymlinksInPath()
+      return workspace.desktopImageURL(for: screen)?.resolvingSymlinksInPath().path
+        == url.resolvingSymlinksInPath().path
         && (settings?[.imageScaling] as? NSNumber)?.uintValue
           == NSImageScaling.scaleProportionallyUpOrDown.rawValue
         && settings?[.allowClipping] as? Bool == true
@@ -75,13 +82,15 @@ struct DesktopService {
       }
       do {
         try write(file, display)
-        results[display.id] = matches(file, display) == true ? .updated : .pending
+        results[display.id] = matches(file, display) == true ? .updated : .submitted
       } catch { results[display.id] = .failed }
     }
-    if results.values.contains(.pending) {
-      try? await Task.sleep(for: .milliseconds(450))
+    // NSWorkspace 可能在桌面已切换后仍返回旧值。只复查，不重复写入。
+    for delay in readbackDelays {
+      guard results.values.contains(.submitted) else { break }
+      try? await Task.sleep(for: delay)
       for display in displays
-      where results[display.id] == .pending && matches(file, display) == true {
+      where results[display.id] == .submitted && matches(file, display) == true {
         results[display.id] = .updated
       }
     }
