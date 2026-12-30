@@ -93,3 +93,53 @@ private func idle(_ model: AppModel) async throws {
   #expect(model.scheduler.next == nil && model.history.isEmpty)
   #expect(try Data(contentsOf: source) == image)
 }
+
+@MainActor @Test func pendingRecoveryAndHistory() async throws {
+  let id = UUID().uuidString
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+  let defaults = try #require(UserDefaults(suiteName: id))
+  defer {
+    defaults.removePersistentDomain(forName: id)
+    try? FileManager.default.removeItem(at: root)
+  }
+  let library = LibraryStore(root: root)
+  let store = ImageStore(root: root, owner: id, cacheRoot: root)
+  let screens = [Display(id: "1", name: "1", width: 10, height: 10)]
+  let image = try JPEG(sampleJPEG())
+  let url = try await store.publish(image, budget: 100000)
+  let photo = Photo(
+    id: "a", source: .local, title: "a.jpg", width: 48, height: 32, digest: image.digest)
+  let previous = Entry(
+    photo: photo, date: Date().addingTimeInterval(-3600), trigger: "手动", displays: screens,
+    results: ["1": .updated])
+  try library.saveMonth([previous], date: previous.date)
+  let pending = Entry(photo: photo, trigger: "计划", displays: screens)
+  try library.save(pending, key: "pending")
+  var written = 0
+  var active: URL? = url
+  let desktop = DesktopService(
+    matches: { file, _ in file == active },
+    write: { file, _ in
+      written += 1
+      active = file
+    })
+  let model = AppModel(defaults: defaults, root: root, desktop: desktop, displays: screens)
+  #expect(model.history.count == 2 && model.current?.id == pending.id && written == 0)
+  #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("pending.json").path))
+  model.pause()
+  active = nil
+  model.move(-1)
+  try await idle(model)
+  #expect(
+    model.current?.id == previous.id && model.history.count == 2 && model.scheduler.next == nil)
+  active = nil
+  model.move(1)
+  try await idle(model)
+  #expect(model.current?.id == pending.id && model.history.count == 2 && written == 2)
+  #expect(model.history.last?.trigger == "计划")
+  model.configure { $0.sources = [] }
+  model.pause()
+  #expect(model.scheduler.next == nil)
+  model.configure { $0.sources = [.commons] }
+  #expect(model.scheduler.next != nil)
+}

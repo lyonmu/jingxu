@@ -111,7 +111,7 @@ struct PreferencesView: View {
       HStack {
         Text("壁纸图源").font(.headline)
         Spacer()
-        caption("\(prefs.ready.count) 个可用")
+        caption("\(model.activePrefs.ready.count) 个可用")
       }
       ForEach(Source.allCases, id: \.self) { source in
         switchRow(
@@ -130,7 +130,8 @@ struct PreferencesView: View {
           choose(readOnly: true) { folder in model.configure { $0.local = folder } }
         }
       }
-      caption(sourceHint(prefs))
+      if model.localUnavailable { caption(Problem.unavailable.rawValue) }
+      caption(sourceHint(model.activePrefs))
       Divider()
       ScheduleView(model: model)
       Divider()

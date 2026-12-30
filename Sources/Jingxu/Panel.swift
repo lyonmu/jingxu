@@ -22,8 +22,8 @@ struct Panel: View {
     }
   }
   private var summary: String {
-    let online = model.prefs.ready.filter { $0 != .local }.count
-    let local = model.prefs.ready.contains(.local)
+    let online = model.activePrefs.ready.filter { $0 != .local }.count
+    let local = model.activePrefs.ready.contains(.local)
     if online == 0 { return local ? "仅本地" : "暂无可用图源" }
     return "在线 \(online) 个" + (local ? " + 本地" : "")
   }
@@ -119,8 +119,9 @@ struct Panel: View {
       if model.current == nil {
         if model.candidate == nil {
           Text("先选一张喜欢的风景").font(.headline)
-          Text(sourceHint(model.prefs)).font(.caption).foregroundStyle(Palette.muted).fixedSize(
-            horizontal: false, vertical: true)
+          Text(sourceHint(model.activePrefs)).font(.caption).foregroundStyle(Palette.muted)
+            .fixedSize(
+              horizontal: false, vertical: true)
         }
         HStack {
           if let candidate = model.candidate {
@@ -178,6 +179,12 @@ struct Panel: View {
           !model.prefs.sources.contains(.commons) && !model.prefs.sources.contains(.openverse))
       }
       ScheduleView(model: model)
+      let budget = model.prefs.budgetGiB * 1024 * 1024 * 1024
+      let used = model.assets.reduce(0) { $0 + $1.size }
+      if used >= budget * 4 / 5 {
+        Text("原图预算剩余 " + sizeText(max(0, budget - used)) + "，可在存储设置中整理。").font(.caption)
+          .foregroundStyle(Palette.accent)
+      }
       if !model.message.isEmpty {
         Text(model.message).font(.caption).foregroundStyle(Palette.muted).fixedSize(
           horizontal: false, vertical: true
@@ -212,7 +219,9 @@ struct ScheduleView: View {
       Button(model.scheduler.paused ? "恢复" : "暂停") { model.pause() }.disabled(
         model.scheduler.frequency == .manual || !model.scheduler.started)
     }
-    if model.scheduler.frequency == .m15 && model.prefs.ready.contains(where: { $0 != .local }) {
+    if model.scheduler.frequency == .m15
+      && model.activePrefs.ready.contains(where: { $0 != .local })
+    {
       Text("每天最多 96 次，按每张 5 MiB 约 480 MiB。已应用原图保留在本机。").font(.caption).foregroundStyle(
         Palette.muted
       ).fixedSize(horizontal: false, vertical: true)

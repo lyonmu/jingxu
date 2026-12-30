@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Network
 import OSLog
 
 @MainActor
@@ -27,6 +28,13 @@ final class AppModel: ObservableObject {
   private var timer: Task<Void, Never>?
   private var request: Task<Void, Never>?
   private var retry: Task<Void, Never>?
+  private var connection: NWPathMonitor?
+  @Published private(set) var localUnavailable = false
+  var activePrefs: Preferences {
+    var value = prefs
+    if localUnavailable { value.local = nil }
+    return value
+  }
   private var subscriptions = Set<AnyCancellable>()
   private var writing = false
   private var partial: Entry?
@@ -35,7 +43,7 @@ final class AppModel: ObservableObject {
   var targets: [Display] { Display.targets(prefs.target, in: screens) }
   var position: Int? { history.firstIndex { $0.id == current?.id } }
   var photo: Photo? { candidate ?? current?.photo }
-  var ready: Bool { !prefs.ready.isEmpty }
+  var ready: Bool { !activePrefs.ready.isEmpty }
   var canRetry: Bool { partial != nil }
   var nextText: String {
     if !ready { return "等待可用图源" }
@@ -67,11 +75,12 @@ final class AppModel: ObservableObject {
       if let data = defaults.data(forKey: "schedule") {
         scheduler = try JSONDecoder().decode(RotationScheduler.self, from: data)
       }
+      validateLocal()
       history = try library.history()
       favorites = try library.read("favorites", as: [Favorite].self) ?? []
       current = try library.read("current", as: Entry.self) ?? history.last
       if let pending = try library.read("pending", as: Entry.self) { try recover(pending) }
-      if current != nil && !scheduler.started {
+      if current != nil && (!scheduler.started || (scheduler.next == nil && ready)) {
         scheduler.started = true
         scheduler.reset(now: Date(), ready: ready)
       }
@@ -85,13 +94,40 @@ final class AppModel: ObservableObject {
     refreshStorage()
     checkTime()
   }
+  private func validateLocal() {
+    localUnavailable = false
+    guard prefs.sources.contains(.local), let folder = prefs.local else { return }
+    localUnavailable =
+      (try? folder.access { FileManager.default.isReadableFile(atPath: $0.path) }) != true
+    if localUnavailable { message = Problem.unavailable.rawValue }
+  }
+  private func volumeChanged() {
+    let wasReady = ready
+    let old = localUnavailable
+    validateLocal()
+    if old != localUnavailable {
+      cancelPending()
+      if localUnavailable && candidate?.source == .local {
+        candidate = nil
+        restorePreview()
+      }
+      if !localUnavailable { message = "本地目录已恢复。" }
+    }
+    if wasReady != ready { scheduler.reset(now: Date(), ready: ready) }
+    checkTime()
+  }
   private func observeSystem() {
+    let notifications = NSWorkspace.shared.notificationCenter
+    notifications.publisher(for: NSWorkspace.didMountNotification)
+      .merge(with: notifications.publisher(for: NSWorkspace.didUnmountNotification))
+      .receive(on: RunLoop.main).sink { [weak self] _ in self?.volumeChanged() }.store(
+        in: &subscriptions)
     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
       .merge(
         with: NotificationCenter.default.publisher(for: .NSSystemClockDidChange),
         NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
       )
-      .receive(on: RunLoop.main).sink { [weak self] _ in self?.checkTime() }.store(
+      .receive(on: RunLoop.main).sink { [weak self] _ in self?.volumeChanged() }.store(
         in: &subscriptions)
     NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
       .receive(on: RunLoop.main).sink { [weak self] _ in
@@ -117,7 +153,15 @@ final class AppModel: ObservableObject {
     let before = ready
     var value = prefs
     change(&value)
+    let changed =
+      prefs.sources != value.sources || prefs.topics != value.topics || prefs.query != value.query
+      || prefs.local != value.local || prefs.target != value.target
     prefs = value
+    guard changed else {
+      persist()
+      return
+    }
+    validateLocal()
     cancelPending()
     candidate = nil
     partial = nil
@@ -126,7 +170,7 @@ final class AppModel: ObservableObject {
       do { try await coordinator.pool.reset() } catch { message = error.localizedDescription }
     }
     if ready != before { scheduler.reset(now: Date(), ready: ready) }
-    message = ready ? "将在下次更换时生效。" : "已停止取图，当前壁纸不变。"
+    if !localUnavailable { message = ready ? "将在下次更换时生效。" : "已停止取图，当前壁纸不变。" }
     checkTime()
   }
   func frequency(_ value: Frequency) {
@@ -138,7 +182,26 @@ final class AppModel: ObservableObject {
     scheduler.paused.toggle()
     reschedule()
   }
+  private func awaitConnection(until deadline: Date) {
+    connection?.cancel()
+    let monitor = NWPathMonitor()
+    connection = monitor
+    monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+      guard path.status == .satisfied else { return }
+      Task { @MainActor in
+        guard let self, let monitor, self.connection === monitor else { return }
+        monitor.cancel()
+        self.connection = nil
+        guard self.scheduler.next == deadline, Date() < deadline else { return }
+        self.retry?.cancel()
+        self.rotate(automatic: true, attempt: 2)
+      }
+    }
+    monitor.start(queue: DispatchQueue(label: "Jingxu.Network"))
+  }
   private func cancelPending() {
+    connection?.cancel()
+    connection = nil
     retry?.cancel()
     if !writing { request?.cancel() }
   }
@@ -175,9 +238,14 @@ final class AppModel: ObservableObject {
   }
   private func commit(_ entry: Entry) throws {
     var list = history
+    if entry.trigger == "回看" {
+      try library.save(entry, key: "current")
+      current = entry
+      return
+    }
     if let index = list.firstIndex(where: { $0.id == entry.id }) {
       list[index] = entry
-    } else if entry.trigger != "回看" {
+    } else {
       list.append(entry)
     }
     try library.saveMonth(list, date: entry.date)
@@ -198,7 +266,9 @@ final class AppModel: ObservableObject {
     }
   }
   func thumbnail(_ photo: Photo) async -> Data? {
-    if let key = photo.previewKey, let data = try? await store.cached(key, folder: prefs.cache) {
+    if !migrating, let key = photo.previewKey,
+      let data = try? await store.cached(key, folder: prefs.cache)
+    {
       return data
     }
     return try? await store.load(photo).preview
@@ -227,9 +297,11 @@ final class AppModel: ObservableObject {
       return
     }
     if !automatic { retry?.cancel() }
+    connection?.cancel()
+    connection = nil
     busy = true
     message = ""
-    let prefs = self.prefs
+    let prefs = activePrefs
     let started = Date()
     request = Task { [self] in
       defer {
@@ -262,6 +334,7 @@ final class AppModel: ObservableObject {
           entry
           ?? Entry(photo: selection.photo, trigger: automatic ? "计划" : "手动", displays: displays)
         if entry != nil && !retrying {
+          record.trigger = "回看"
           record.displays = displays
           record.results = [:]
         }
@@ -302,6 +375,10 @@ final class AppModel: ObservableObject {
             [.timedOut, .notConnectedToInternet, .networkConnectionLost].contains($0.code)
           } == true
         if automatic, transient, attempt < 2, let next = scheduler.next {
+          if (error as? URLError)?.code == .notConnectedToInternet {
+            awaitConnection(until: next)
+            return
+          }
           let delay = Double(attempt == 0 ? 30 : 120) + Double.random(in: 0...3)
           guard Date().addingTimeInterval(delay) < next else { return }
           retry = Task { [weak self] in
@@ -332,6 +409,7 @@ final class AppModel: ObservableObject {
         storageMessage = error.localizedDescription
       }
       do { cacheSize = try await store.cacheSize(prefs.cache) } catch {
+        cacheSize = 0
         storageMessage = "缓存目录不可用，请重新授权或恢复默认。"
       }
     }
