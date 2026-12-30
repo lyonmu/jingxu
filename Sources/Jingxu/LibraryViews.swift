@@ -96,6 +96,10 @@ struct GalleryView: View {
   @State private var selected: Photo?
   @State private var chosen: Asset?
   @State private var image: Data?
+  private var groups: [(day: Date, entries: [Entry])] {
+    let days = Dictionary(grouping: items) { Calendar.current.startOfDay(for: $0.date) }
+    return days.keys.sorted(by: >).map { ($0, days[$0] ?? []) }
+  }
   private var items: [Entry] {
     if page == .favorites {
       return model.favorites.map {
@@ -126,19 +130,27 @@ struct GalleryView: View {
                 }.buttonStyle(.plain).accessibilityLabel("查看原图 " + String(asset.id.prefix(8)))
               }
             } else {
-              ForEach(items, id: \.date) { entry in
-                Button {
-                  selected = entry.photo
-                } label: {
-                  VStack(alignment: .leading, spacing: 5) {
-                    AsyncThumbnail(model: model, photo: entry.photo)
-                    Text(entry.photo.title).lineLimit(1)
-                    Text(
-                      entry.date.formatted(date: .abbreviated, time: .shortened) + " · "
-                        + entry.photo.artist
-                    ).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
+              ForEach(groups, id: \.day) { group in
+                Section {
+                  ForEach(group.entries, id: \.date) { entry in
+                    Button {
+                      if selected?.id != entry.photo.id { image = nil }
+                      selected = entry.photo
+                    } label: {
+                      VStack(alignment: .leading, spacing: 5) {
+                        AsyncThumbnail(model: model, photo: entry.photo)
+                        Text(entry.photo.title).lineLimit(1)
+                        Text(
+                          entry.date.formatted(date: .omitted, time: .shortened) + " · "
+                            + entry.photo.artist
+                        ).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
+                      }
+                    }.buttonStyle(.plain)
                   }
-                }.buttonStyle(.plain)
+                } header: {
+                  Text(group.day.formatted(date: .abbreviated, time: .omitted)).font(.headline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
               }
             }
           }
@@ -150,7 +162,12 @@ struct GalleryView: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 10) {
             if selected != nil || chosen != nil {
-              Artwork(data: image).frame(height: 148)
+              if let image {
+                Artwork(data: image).frame(height: 148)
+              } else {
+                Label("暂无本地预览", systemImage: "photo").frame(maxWidth: .infinity, minHeight: 148)
+                  .background(Palette.soft, in: RoundedRectangle(cornerRadius: 10))
+              }
               if let selected {
                 PhotoDetail(photo: selected)
                 if page != .originals {
@@ -189,7 +206,10 @@ struct GalleryView: View {
       }
       .task(id: chosen?.id) { if let chosen { image = try? await model.store.thumbnail(chosen) } }
       .task(id: selected?.id) {
-        if let selected, page != .originals { image = await model.thumbnail(selected) }
+        if let selected, page != .originals {
+          let data = await model.thumbnail(selected)
+          if !Task.isCancelled { image = data }
+        }
       }
   }
 }

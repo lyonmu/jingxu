@@ -45,6 +45,17 @@ final class InterfaceTests: XCTestCase {
     let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
     view.cacheDisplay(in: view.bounds, to: bitmap)
     XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, Int(size.width))
+    if name == "Panel" {
+      let pixel = try XCTUnwrap(
+        bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 4)?.usingColorSpace(.sRGB))
+      XCTAssertGreaterThan(pixel.alphaComponent, 0.95)
+      XCTAssertGreaterThan(pixel.redComponent, 0.1)
+      if mode == .light {
+        XCTAssertGreaterThan(pixel.redComponent, pixel.blueComponent)
+      } else {
+        XCTAssertGreaterThan(pixel.blueComponent, pixel.redComponent)
+      }
+    }
     let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     XCTAssertGreaterThan(data.count, 2000)
     if let folder = ProcessInfo.processInfo.environment["JINGXU_SNAPSHOTS"] {
