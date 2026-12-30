@@ -1,0 +1,388 @@
+import AppKit
+import Combine
+import OSLog
+
+@MainActor
+final class AppModel: ObservableObject {
+  @Published private(set) var prefs = Preferences()
+  @Published private(set) var scheduler = RotationScheduler()
+  @Published private(set) var history: [Entry] = []
+  @Published private(set) var favorites: [Favorite] = []
+  @Published private(set) var screens: [Display] = []
+  @Published private(set) var current: Entry?
+  @Published private(set) var candidate: Photo?
+  @Published private(set) var preview: Data?
+  @Published private(set) var busy = false
+  @Published private(set) var blocked = false
+  @Published var message = ""
+  @Published var storageMessage = ""
+  @Published var cacheSize = 0
+  @Published var assets: [Asset] = []
+  @Published var migrating = false
+  private let desktop: DesktopService
+  private let defaults: UserDefaults
+  private let coordinator: RotationCoordinator
+  let store: ImageStore
+  private var library: LibraryStore
+  private var timer: Task<Void, Never>?
+  private var request: Task<Void, Never>?
+  private var retry: Task<Void, Never>?
+  private var subscriptions = Set<AnyCancellable>()
+  private var writing = false
+  private var partial: Entry?
+  private let log = Logger(subsystem: "com.lyonmu.Jingxu", category: "Rotation")
+
+  var targets: [Display] { Display.targets(prefs.target, in: screens) }
+  var position: Int? { history.firstIndex { $0.id == current?.id } }
+  var photo: Photo? { candidate ?? current?.photo }
+  var ready: Bool { !prefs.ready.isEmpty }
+  var canRetry: Bool { partial != nil }
+  var nextText: String {
+    if !ready { return "等待可用图源" }
+    if scheduler.frequency == .manual { return "手动更换" }
+    if scheduler.paused { return "已暂停自动更换" }
+    guard let due = scheduler.next else { return "首次应用后开始" }
+    return "下次 "
+      + due.formatted(
+        date: Calendar.current.isDateInToday(due) ? .omitted : .abbreviated, time: .shortened)
+  }
+
+  init(
+    defaults: UserDefaults = .standard, root: URL = LibraryStore.support,
+    desktop: DesktopService = .live, displays: [Display]? = nil
+  ) {
+    self.defaults = defaults
+    self.desktop = desktop
+    library = LibraryStore(root: root)
+    let owner = defaults.string(forKey: "cache-owner") ?? UUID().uuidString
+    defaults.set(owner, forKey: "cache-owner")
+    store = ImageStore(
+      root: root, owner: owner, cacheRoot: displays == nil ? ImageStore.defaultCache : root)
+    coordinator = RotationCoordinator(store: store)
+    screens = displays ?? DesktopService.displays
+    do {
+      if let data = defaults.data(forKey: "preferences") {
+        prefs = try JSONDecoder().decode(Preferences.self, from: data)
+      }
+      if let data = defaults.data(forKey: "schedule") {
+        scheduler = try JSONDecoder().decode(RotationScheduler.self, from: data)
+      }
+      history = try library.history()
+      favorites = try library.read("favorites", as: [Favorite].self) ?? []
+      current = try library.read("current", as: Entry.self) ?? history.last
+      if let pending = try library.read("pending", as: Entry.self) { try recover(pending) }
+      if current != nil && !scheduler.started {
+        scheduler.started = true
+        scheduler.reset(now: Date(), ready: ready)
+      }
+      if library.restored { message = "已从上一次有效索引恢复，损坏的文件已隔离。" }
+    } catch {
+      block(error)
+      return
+    }
+    if displays == nil { observeSystem() }
+    restorePreview()
+    refreshStorage()
+    checkTime()
+  }
+  private func observeSystem() {
+    NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+      .merge(
+        with: NotificationCenter.default.publisher(for: .NSSystemClockDidChange),
+        NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
+      )
+      .receive(on: RunLoop.main).sink { [weak self] _ in self?.checkTime() }.store(
+        in: &subscriptions)
+    NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+      .receive(on: RunLoop.main).sink { [weak self] _ in
+        guard let self else { return }
+        self.screens = DesktopService.displays
+        if !self.writing { self.request?.cancel() }
+      }.store(in: &subscriptions)
+  }
+  private func block(_ error: Error) {
+    blocked = true
+    timer?.cancel()
+    retry?.cancel()
+    message = "本地记录读写失败，已停止换图。" + error.localizedDescription
+  }
+  private func persist() {
+    do {
+      defaults.set(try JSONEncoder().encode(prefs), forKey: "preferences")
+      defaults.set(try JSONEncoder().encode(scheduler), forKey: "schedule")
+    } catch { block(error) }
+  }
+  func configure(_ change: (inout Preferences) -> Void) {
+    guard !blocked else { return }
+    let before = ready
+    var value = prefs
+    change(&value)
+    prefs = value
+    cancelPending()
+    candidate = nil
+    partial = nil
+    restorePreview()
+    Task { await coordinator.pool.reset() }
+    if ready != before { scheduler.reset(now: Date(), ready: ready) }
+    message = ready ? "将在下次更换时生效。" : "已停止取图，当前壁纸不变。"
+    checkTime()
+  }
+  func frequency(_ value: Frequency) {
+    scheduler.frequency = value
+    if value == .manual { scheduler.paused = false }
+    reschedule()
+  }
+  func pause() {
+    scheduler.paused.toggle()
+    reschedule()
+  }
+  private func cancelPending() {
+    retry?.cancel()
+    if !writing { request?.cancel() }
+  }
+  private func reschedule() {
+    cancelPending()
+    scheduler.reset(now: Date(), ready: ready)
+    checkTime()
+  }
+  func checkTime(now: Date = Date()) {
+    timer?.cancel()
+    guard !blocked else { return }
+    scheduler.timeZoneChanged(now: now)
+    if !ready { scheduler.reset(now: now, ready: false) }
+    if !busy && !migrating && scheduler.consume(now: now) {
+      retry?.cancel()
+      rotate(automatic: true)
+    }
+    persist()
+    if let next = scheduler.next, next > now {
+      timer = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(next.timeIntervalSince(now))) } catch { return }
+        self?.checkTime()
+      }
+    }
+  }
+  private func recover(_ pending: Entry) throws {
+    let url = try store.file(pending.photo.digest)
+    var entry = pending
+    for display in entry.displays where desktop.matches(url, display) == true {
+      if entry.results[display.id] != .unchanged { entry.results[display.id] = .updated }
+    }
+    if entry.results.values.contains(.updated) { try commit(entry) }
+    try library.finishPending()
+  }
+  private func commit(_ entry: Entry) throws {
+    var list = history
+    if let index = list.firstIndex(where: { $0.id == entry.id }) {
+      list[index] = entry
+    } else if entry.trigger != "回看" {
+      list.append(entry)
+    }
+    try library.saveMonth(list, date: entry.date)
+    try library.save(entry, key: "current")
+    history = list
+    current = entry
+  }
+  func restorePreview() {
+    let entry = current
+    if entry == nil {
+      preview = nil
+      return
+    }
+    Task {
+      guard let entry else { return }
+      let data = await thumbnail(entry.photo)
+      if current?.id == entry.id && candidate == nil { preview = data }
+    }
+  }
+  func thumbnail(_ photo: Photo) async -> Data? {
+    if let key = photo.previewKey, let data = try? await store.cached(key, folder: prefs.cache) {
+      return data
+    }
+    return try? await store.load(photo).preview
+  }
+  func move(_ delta: Int) {
+    if let position, history.indices.contains(position + delta) {
+      rotate(entry: history[position + delta])
+    } else if delta > 0 {
+      rotate()
+    }
+  }
+  func retryFailed() {
+    guard let partial else { return }
+    rotate(entry: partial, retrying: true)
+  }
+  func rotate(
+    previewOnly: Bool = false, selected: Photo? = nil, entry: Entry? = nil, retrying: Bool = false,
+    automatic: Bool = false, attempt: Int = 0
+  ) {
+    guard !busy, !blocked, !migrating, ready else { return }
+    guard !automatic || (scheduler.started && !scheduler.paused && scheduler.frequency != .manual)
+    else { return }
+    let displays = retrying ? entry?.failed ?? [] : targets
+    guard !displays.isEmpty else {
+      message = Problem.offline.rawValue
+      return
+    }
+    if !automatic { retry?.cancel() }
+    busy = true
+    message = ""
+    let prefs = self.prefs
+    let started = Date()
+    request = Task { [self] in
+      defer {
+        writing = false
+        busy = false
+        request = nil
+        checkTime()
+        refreshStorage()
+        log.info("完成请求，耗时 \(Date().timeIntervalSince(started),privacy:.public) 秒")
+      }
+      do {
+        let selection: Selection
+        if let known = entry?.photo ?? selected {
+          selection = try await coordinator.prepare(known, prefs: prefs, displays: displays)
+        } else {
+          selection = try await coordinator.choose(
+            prefs: prefs, displays: displays, preview: previewOnly, current: photo, history: history
+          )
+        }
+        try Task.checkCancellation()
+        guard retrying || targets == displays else { throw Problem.offline }
+        if previewOnly {
+          candidate = selection.photo
+          preview = selection.preview
+          message = selection.message ?? "预览不会修改桌面。"
+          return
+        }
+        guard let url = selection.file else { throw Problem.missing }
+        var record =
+          entry
+          ?? Entry(photo: selection.photo, trigger: automatic ? "计划" : "手动", displays: displays)
+        if entry != nil && !retrying {
+          record.displays = displays
+          record.results = [:]
+        }
+        for display in displays where desktop.matches(url, display) == true {
+          record.results[display.id] = .unchanged
+        }
+        try library.save(record, key: "pending")
+        writing = true
+        let results = await desktop.apply(url, to: displays)
+        record.results.merge(results) { _, new in new }
+        do {
+          if results.values.contains(.updated) {
+            try commit(record)
+            candidate = nil
+            preview = selection.preview
+            scheduler.started = true
+            if !automatic && !retrying || scheduler.next == nil {
+              scheduler.reset(now: Date(), ready: ready)
+            }
+          }
+          try library.finishPending()
+        } catch {
+          block(error)
+          return
+        }
+        partial = record.failed.isEmpty ? nil : record
+        let status = record.displays.map {
+          $0.name + "：" + (record.results[$0.id]?.rawValue ?? "未确认")
+        }.joined(separator: "，")
+        message = [status, selection.message].compactMap { $0 }.joined(separator: "\n")
+      } catch {
+        if Task.isCancelled { return }
+        log.error("请求失败：\(String(describing:type(of:error)),privacy:.public)")
+        message = error.localizedDescription + " 当前壁纸不变。"
+        let transient =
+          (error as? Problem == .network)
+          || (error as? URLError).map {
+            [.timedOut, .notConnectedToInternet, .networkConnectionLost].contains($0.code)
+          } == true
+        if automatic, transient, attempt < 2, let next = scheduler.next {
+          let delay = Double(attempt == 0 ? 30 : 120) + Double.random(in: 0...3)
+          guard Date().addingTimeInterval(delay) < next else { return }
+          retry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, self.scheduler.next == next, Date() < next else { return }
+            self.rotate(automatic: true, attempt: attempt + 1)
+          }
+        }
+      }
+    }
+  }
+
+  func toggleFavorite(_ photo: Photo) {
+    var updated = favorites
+    if updated.contains(where: { $0.photo.id == photo.id }) {
+      updated.removeAll { $0.photo.id == photo.id }
+    } else {
+      updated.insert(Favorite(photo: photo), at: 0)
+    }
+    do {
+      try library.save(updated, key: "favorites")
+      favorites = updated
+    } catch { message = error.localizedDescription }
+  }
+  func refreshStorage() {
+    Task {
+      do { assets = try await store.originals() } catch {
+        storageMessage = error.localizedDescription
+      }
+      do { cacheSize = try await store.cacheSize(prefs.cache) } catch {
+        storageMessage = "缓存目录不可用，请重新授权或恢复默认。"
+      }
+    }
+  }
+  func migrate(_ folder: Folder?, startEmpty: Bool) {
+    guard !migrating, !busy else { return }
+    let old = prefs.cache
+    migrating = true
+    Task {
+      defer {
+        migrating = false
+        refreshStorage()
+        checkTime()
+      }
+      do {
+        try await store.migrate(from: old, to: folder, startEmpty: startEmpty)
+        prefs.cache = folder
+        persist()
+        guard !blocked else { return }
+        storageMessage = "缓存位置已更新。"
+        if !startEmpty {
+          do { try await store.clear(old) } catch { storageMessage = "已迁移，旧缓存未能完全清理。" }
+        }
+      } catch { storageMessage = "迁移失败，保留原位置。" + error.localizedDescription }
+    }
+  }
+  func clearCache() {
+    Task {
+      do {
+        try await store.clear(prefs.cache)
+        storageMessage = "已清理缓存，保留原图与导出文件。"
+        refreshStorage()
+      } catch { storageMessage = error.localizedDescription }
+    }
+  }
+  func export(_ photo: Photo, to destination: URL? = nil) async throws {
+    try await store.export(
+      photo, directory: destination == nil ? prefs.export : nil, destination: destination)
+  }
+  func remove(_ asset: Asset) {
+    guard !busy, canRemove(asset) else { return }
+    Task {
+      do {
+        try await store.remove(asset)
+        refreshStorage()
+      } catch { storageMessage = error.localizedDescription }
+    }
+  }
+  func canRemove(_ asset: Asset) -> Bool {
+    guard asset.id != current?.photo.digest else { return false }
+    return !NSScreen.screens.contains {
+      NSWorkspace.shared.desktopImageURL(for: $0)?.resolvingSymlinksInPath()
+        == asset.url.resolvingSymlinksInPath()
+    }
+  }
+}

@@ -59,6 +59,7 @@ struct Photo: Codable, Identifiable, Sendable {
   var digest: String?
   var filter: String?
   var credit: String?
+  var previewKey: String?
   var attribution: String {
     if source == .local { return "本地图片 · " + title }
     return [

@@ -187,7 +187,9 @@ actor ImageStore {
   private let owner: String
   private let fm = FileManager.default
   static let defaultCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-  init(root: URL = LibraryStore.support, owner: String) {
+  private let cacheRoot: URL
+  init(root: URL = LibraryStore.support, owner: String, cacheRoot: URL = ImageStore.defaultCache) {
+    self.cacheRoot = cacheRoot
     self.root = root.appendingPathComponent("Originals", isDirectory: true)
     self.owner = owner
   }
@@ -199,7 +201,7 @@ actor ImageStore {
       return try body(&cache)
     }
     if let folder { return try folder.access(access) }
-    return try access(Self.defaultCache)
+    return try access(cacheRoot)
   }
   func cacheSize(_ folder: Folder?) throws -> Int { try withCache(folder) { $0.size } }
   func clear(_ folder: Folder?) throws { try withCache(folder) { try $0.clear() } }
