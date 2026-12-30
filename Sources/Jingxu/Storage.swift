@@ -242,6 +242,7 @@ actor ImageStore {
     guard let digest, digest.validDigest else { throw Problem.invalid }
     return root.appendingPathComponent(digest + ".jpg")
   }
+  func thumbnail(_ asset: Asset) throws -> Data { try JPEG(JPEG.read(file(asset.id))).preview }
   func load(_ photo: Photo) throws -> JPEG {
     try JPEG(JPEG.read(file(photo.digest)), expected: photo)
   }
