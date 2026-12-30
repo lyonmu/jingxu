@@ -18,12 +18,12 @@
    targets = (100000000000000000000005);
   };
   100000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000010, 100000000000000000000011); defaultConfigurationName = Release;};
-  100000000000000000000003 = {isa = PBXGroup; children = (100000000000000000000006, 100000000000000000000004); sourceTree = "<group>";};
+  100000000000000000000003 = {isa = PBXGroup; children = (100000000000000000000006, 100000000000000000000015, 100000000000000000000004); sourceTree = "<group>";};
   100000000000000000000004 = {isa = PBXGroup; children = (100000000000000000000007); name = Products; sourceTree = "<group>";};
   100000000000000000000005 = {
    isa = PBXNativeTarget;
    buildConfigurationList = 100000000000000000000008;
-   buildPhases = (100000000000000000000009);
+   buildPhases = (100000000000000000000009, 100000000000000000000017);
    buildRules = ();
    dependencies = ();
    fileSystemSynchronizedGroups = (100000000000000000000006);
@@ -41,6 +41,9 @@
   100000000000000000000012 = {isa = XCBuildConfiguration; name = Debug; baseConfigurationReference = 100000000000000000000014; buildSettings = {};};
   100000000000000000000013 = {isa = XCBuildConfiguration; name = Release; baseConfigurationReference = 100000000000000000000014; buildSettings = {};};
   100000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Jingxu.xcconfig; sourceTree = SOURCE_ROOT;};
+  100000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Resources/Assets.xcassets; sourceTree = SOURCE_ROOT;};
+  100000000000000000000016 = {isa = PBXBuildFile; fileRef = 100000000000000000000015;};
+  100000000000000000000017 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000016); runOnlyForDeploymentPostprocessing = 0;};
  };
  rootObject = 100000000000000000000001;
 }
