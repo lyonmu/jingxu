@@ -58,7 +58,7 @@ final class AppModel: ObservableObject {
     defaults.set(owner, forKey: "cache-owner")
     store = ImageStore(
       root: root, owner: owner, cacheRoot: displays == nil ? ImageStore.defaultCache : root)
-    coordinator = RotationCoordinator(store: store)
+    coordinator = RotationCoordinator(store: store, root: root)
     screens = displays ?? DesktopService.displays
     do {
       if let data = defaults.data(forKey: "preferences") {
@@ -122,7 +122,9 @@ final class AppModel: ObservableObject {
     candidate = nil
     partial = nil
     restorePreview()
-    Task { await coordinator.pool.reset() }
+    Task {
+      do { try await coordinator.pool.reset() } catch { message = error.localizedDescription }
+    }
     if ready != before { scheduler.reset(now: Date(), ready: ready) }
     message = ready ? "将在下次更换时生效。" : "已停止取图，当前壁纸不变。"
     checkTime()

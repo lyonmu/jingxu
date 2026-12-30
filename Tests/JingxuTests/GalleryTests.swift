@@ -18,8 +18,8 @@ import Testing
   #expect(
     try parse(sample.replacingOccurrences(of: "https://upload.", with: "http://upload.")) == nil)
   let hit = OpenverseClient.Hit(
-    foreign_landing_url: URL(string: "https://commons.wikimedia.org/w/index.php?curid=8"),
-    license_url: photo.licenseURL, source: "wikimedia", mature: false)
+    foreignLandingURL: URL(string: "https://commons.wikimedia.org/w/index.php?curid=8"),
+    licenseURL: photo.licenseURL, source: "wikimedia", mature: false)
   #expect(try parse(sample, hits: [hit])?.id == photo.id)
   #expect(try parse(sample, hits: []) == nil)
   #expect(try parse(sample.replacingOccurrences(of: "4096", with: "50000")) == nil)
@@ -50,4 +50,20 @@ func onlineSample() async throws {
     let preview = try JPEG(await pool.http.load(thumbnail))
     #expect(preview.width > 0)
   }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["JINGXU_ORIGINAL"] == "1"))
+func firstOnlineWallpaper() async throws {
+  let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: base) }
+  let store = ImageStore(root: base, owner: "sample", cacheRoot: base)
+  let coordinator = RotationCoordinator(store: store)
+  let screens = [Display(id: "test", name: "test", width: 3420, height: 2224)]
+  let prefs = Preferences()
+  let first = try await coordinator.choose(
+    prefs: prefs, displays: screens, preview: true, current: nil, history: [])
+  #expect(first.file == nil)
+  let prepared = try await coordinator.prepare(first.photo, prefs: prefs, displays: screens)
+  #expect(prepared.photo.digest != nil)
+  #expect(try await store.originals().count == 1)
 }

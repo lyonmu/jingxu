@@ -45,6 +45,7 @@ actor GalleryHTTP {
     guard RedirectPolicy.allowed(url), let host = url.host else { throw Problem.forbidden }
     if let until = blocked[host], until > Date() { throw Problem.limited }
     let (stream, response) = try await session.bytes(from: url)
+    defer { stream.task.cancel() }
     guard let http = response as? HTTPURLResponse, RedirectPolicy.allowed(response.url) else {
       throw Problem.forbidden
     }
@@ -60,6 +61,7 @@ actor GalleryHTTP {
     data.reserveCapacity(max(0, Int(response.expectedContentLength)))
     for try await byte in stream {
       guard data.count < limit else { throw Problem.invalid }
+      if data.count % 65536 == 0 { try Task.checkCancellation() }
       data.append(byte)
     }
     return data
@@ -69,15 +71,24 @@ actor GalleryHTTP {
 struct OpenverseClient {
   struct Response: Decodable {
     let results: [Hit]
-    let page_count: Int
+    let pageCount: Int
+    enum CodingKeys: String, CodingKey {
+      case results
+      case pageCount = "page_count"
+    }
   }
   struct Hit: Decodable {
-    let foreign_landing_url: URL?
-    let license_url: URL?
+    let foreignLandingURL: URL?
+    let licenseURL: URL?
     let source: String?
     let mature: Bool?
+    enum CodingKeys: String, CodingKey {
+      case foreignLandingURL = "foreign_landing_url"
+      case licenseURL = "license_url"
+      case source, mature
+    }
     var pageID: Int? {
-      guard source == "wikimedia", mature == false, let page = foreign_landing_url,
+      guard source == "wikimedia", mature == false, let page = foreignLandingURL,
         page.host == "commons.wikimedia.org", RedirectPolicy.allowed(page),
         let value = URLComponents(url: page, resolvingAgainstBaseURL: false)?.queryItems?.first(
           where: { $0.name == "curid" })?.value
@@ -153,7 +164,7 @@ struct CommonsClient {
       }
     guard valid else { return nil }
     if let hits {
-      guard let hit = hits.first(where: { $0.pageID == id }), licensePath(hit.license_url) == path
+      guard let hit = hits.first(where: { $0.pageID == id }), licensePath(hit.licenseURL) == path
       else { return nil }
     }
     return Photo(
@@ -198,17 +209,28 @@ struct CommonsClient {
 }
 
 actor CandidatePool {
-  private struct Queue {
+  private struct Queue: Codable, Sendable {
+    var fetched = Date()
     var items: [Photo] = []
     var cursor: [String: String] = [:]
     var page = 1
   }
   private var queues: [String: Queue] = [:]
+  private var storage: LibraryStore?
+  private var loaded = false
+  init(root: URL? = nil) {
+    storage = root.map { LibraryStore(root: $0) }
+  }
+  private func saveQueues() throws {
+    try storage?.save(queues, key: "candidates")
+  }
   private var last: Source?
   private var topicIndex = 0
   let http = GalleryHTTP()
-  func reset() {
+  func reset() throws {
     queues.removeAll()
+    loaded = true
+    try saveQueues()
     topicIndex = 0
   }
   func order(_ prefs: Preferences) -> [Source] {
@@ -230,11 +252,19 @@ actor CandidatePool {
     let topic = prefs.topics[topicIndex % prefs.topics.count]
     let filter = prefs.keyword.isEmpty ? topic.category : "q:" + prefs.keyword
     let key = source.rawValue + ":" + filter
+    if !loaded {
+      queues = try storage?.read("candidates", as: [String: Queue].self) ?? [:]
+      queues = queues.filter { Date().timeIntervalSince($0.value.fetched) < 86400 }
+      loaded = true
+    }
     var queue = queues[key] ?? Queue()
     // Only fetch metadata when the current batch has no eligible matches.
     for attempt in 0...1 {
       try Task.checkCancellation()
-      let candidates = queue.items.filter { $0.fits(displays) && !excluding.contains($0.id) }
+      let candidates = queue.items.filter { photo in
+        photo.fits(displays) && prefs.permits(photo) && photo.source == source
+          && !excluding.contains(photo.id) && !excluding.contains(photo.version ?? "")
+      }
       if let best = candidates.shuffled().sorted(by: {
         $0.cropLoss(displays) < $1.cropLoss(displays)
       }).prefix(5).randomElement() {
@@ -242,6 +272,7 @@ actor CandidatePool {
           $0.id == best.id || $0.version == best.version || $0.original == best.original
         }
         queues[key] = queue
+        try saveQueues()
         return best
       }
       if attempt == 1 { break }
@@ -250,14 +281,16 @@ actor CandidatePool {
         let result = try await OpenverseClient.search(
           prefs.keyword.isEmpty ? topic.search : prefs.keyword, page: queue.page, http: http)
         hits = result.results
-        queue.page = queue.page >= result.page_count ? 1 : queue.page + 1
+        queue.page = queue.page >= result.pageCount ? 1 : queue.page + 1
       }
       let batch = try await CommonsClient.batch(
         topic: topic, filter: filter, hits: hits, cursor: queue.cursor, http: http)
       try Task.checkCancellation()
+      queue.fetched = Date()
       queue.items = batch.0
       queue.cursor = batch.1 ?? [:]
       queues[key] = queue
+      try saveQueues()
     }
     throw Problem.empty
   }

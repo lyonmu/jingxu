@@ -8,9 +8,12 @@ struct Selection: Sendable {
 }
 
 actor RotationCoordinator {
-  let pool = CandidatePool()
+  let pool: CandidatePool
   let store: ImageStore
-  init(store: ImageStore) { self.store = store }
+  init(store: ImageStore, root: URL? = nil) {
+    self.store = store
+    pool = CandidatePool(root: root)
+  }
 
   private func local(_ prefs: Preferences, displays: [Display], excluding: Set<String>) throws -> (
     Photo, JPEG
@@ -57,6 +60,8 @@ actor RotationCoordinator {
     } else if let stored = try? await store.load(photo) {
       jpeg = stored
     } else {
+      let used = try await store.originals().reduce(0) { $0 + $1.size }
+      guard photo.size <= prefs.budgetGiB * 1024 * 1024 * 1024 - used else { throw Problem.budget }
       jpeg = try await fetch(photo, prefs: prefs)
     }
     try Task.checkCancellation()
