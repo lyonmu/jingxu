@@ -2,20 +2,29 @@ import SwiftUI
 
 enum PanelPage: String, CaseIterable {
   case general = "通用"
+  case topics = "主题"
+  case gallery = "图库"
   case displays = "显示器"
   case storage = "存储"
   case about = "关于"
 }
+
+struct SettingsNavigation {
+  var page: PanelPage
+  var gallery: GalleryPage = .history
+  var selection: GallerySelection?
+}
+
 struct Panel: View {
   @ObservedObject var model: AppModel
-  @State private var page: PanelPage?
+  @State var settingsEntry: SettingsNavigation?
   @State private var detail = false
   @State private var opener = "settings"
   @FocusState private var focus: String?
 
   private var panelHeight: CGFloat {
     min(
-      model.current == nil && page == nil ? 504 : 560,
+      model.current == nil && settingsEntry == nil ? 504 : 560,
       (NSScreen.main?.visibleFrame.height ?? 700) - 48)
   }
   private var summary: String {
@@ -26,38 +35,17 @@ struct Panel: View {
   }
   private func back() {
     detail = false
-    page = nil
+    settingsEntry = nil
     DispatchQueue.main.async { focus = opener }
   }
-  private func open(_ page: PanelPage, from: String) {
+  private func open(_ page: PanelPage, gallery: GalleryPage = .history, from: String) {
     opener = from
-    self.page = page
+    settingsEntry = SettingsNavigation(page: page, gallery: gallery)
   }
   var body: some View {
     VStack(spacing: 12) {
-      if let section = page {
-        HStack {
-          Button("‹ 返回", action: back).keyboardShortcut(.cancelAction)
-          Spacer()
-          Text("设置").font(.headline)
-          Spacer()
-          Color.clear.frame(width: 58, height: 1)
-        }
-        HStack(spacing: 4) {
-          ForEach(PanelPage.allCases, id: \.self) { item in
-            Button {
-              page = item
-            } label: {
-              Text(item.rawValue).frame(maxWidth: .infinity)
-            }
-            .buttonStyle(ActionStyle(primary: item == section)).accessibilityAddTraits(
-              item == section ? .isSelected : [])
-          }
-        }
-        ScrollView(showsIndicators: false) {
-          PreferencesView(model: model, page: section).padding(.vertical, 4)
-        }.id(
-          section)
+      if let settingsEntry {
+        PreferencesView(model: model, navigation: settingsEntry, back: back)
       } else if detail, let photo = model.photo {
         HStack {
           Button("‹ 返回", action: back).keyboardShortcut(.cancelAction)
@@ -172,10 +160,8 @@ struct Panel: View {
             ? model.prefs.topics.map(\.rawValue).joined(separator: "、") : model.prefs.keyword)
             + " ›"
         ) {
-          Windows.shared.show("壁纸主题", size: NSSize(width: 520, height: 440)) {
-            TopicsView(model: model)
-          }
-        }.lineLimit(1).disabled(
+          open(.topics, from: "topics")
+        }.focused($focus, equals: "topics").lineLimit(1).disabled(
           !model.prefs.sources.contains(.commons) && !model.prefs.sources.contains(.openverse))
       }
       ScheduleView(model: model)
@@ -195,8 +181,9 @@ struct Panel: View {
       Spacer(minLength: 0).layoutPriority(-2)
       Divider()
       HStack {
-        Button("历史") { model.gallery(.history) }
-        Button("我的收藏") { model.gallery(.favorites) }
+        Button("历史") { open(.gallery, from: "history") }.focused($focus, equals: "history")
+        Button("我的收藏") { open(.gallery, gallery: .favorites, from: "favorites") }
+          .focused($focus, equals: "favorites")
         Spacer()
         Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
       }

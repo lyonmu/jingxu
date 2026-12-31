@@ -156,26 +156,3 @@ struct Artwork: View {
       .animation(reduce ? nil : .easeInOut(duration: 0.18), value: data)
   }
 }
-
-@MainActor
-final class Windows {
-  static let shared = Windows()
-  private var windows = [String: NSWindow]()
-  func show<V: View>(_ title: String, size: NSSize, @ViewBuilder content: () -> V) {
-    let window =
-      windows[title]
-      ?? NSWindow(
-        contentRect: NSRect(origin: .zero, size: size),
-        styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered,
-        defer: false)
-    window.title = title
-    window.isReleasedWhenClosed = false
-    window.contentViewController = NSHostingController(
-      rootView: content().frame(minWidth: size.width, minHeight: size.height).jingxuStyle())
-    if windows[title] == nil { window.center() }
-    windows[title] = window
-    NSApp.activate(ignoringOtherApps: true)
-    window.makeKeyAndOrderFront(nil)
-  }
-  func close(_ title: String) { windows[title]?.close() }
-}

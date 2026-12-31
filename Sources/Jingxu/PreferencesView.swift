@@ -53,23 +53,70 @@ extension AppModel {
 
 struct PreferencesView: View {
   @ObservedObject var model: AppModel
-  let page: PanelPage
+  @State var navigation: SettingsNavigation
+  let back: () -> Void
   @State private var login = SMAppService.mainApp.status
   @State private var status = ""
   private var prefs: Preferences { model.prefs }
   private var used: Int { model.assets.reduce(0) { $0 + $1.size } }
   private var budget: Int { prefs.budgetGiB * 1024 * 1024 * 1024 }
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      switch page {
-      case .general: general
-      case .displays: displays
-      case .storage: storage
-      case .about: about
+    HStack {
+      Button("‹ 返回") {
+        if navigation.selection != nil { navigation.selection = nil } else { back() }
+      }.keyboardShortcut(.cancelAction)
+      Spacer()
+    }.overlay {
+      Text(navigation.selection == nil ? "设置" : navigation.gallery.rawValue).font(.headline)
+    }
+    ZStack {
+      VStack(spacing: 12) {
+        tabs
+        switch navigation.page {
+        case .topics:
+          TopicsView(model: model, back: back)
+        case .gallery:
+          GalleryView(model: model, navigation: $navigation)
+        case .general: scroll(general)
+        case .displays: scroll(displays)
+        case .storage: scroll(storage)
+        case .about: scroll(about)
+        }
       }
-      if !status.isEmpty { Text(status).foregroundStyle(Palette.accent).font(.caption) }
-    }.frame(maxWidth: .infinity, alignment: .leading)
-      .toggleStyle(.switch).onChange(of: page) { _ in status = "" }
+      .opacity(navigation.selection == nil ? 1 : 0)
+      .disabled(navigation.selection != nil)
+      .accessibilityHidden(navigation.selection != nil)
+      if let selection = navigation.selection {
+        GalleryDetail(model: model, selection: selection) { navigation.selection = nil }
+      }
+    }.onChange(of: navigation.page) { _ in status = "" }
+  }
+  private func scroll(_ content: some View) -> some View {
+    ScrollView(showsIndicators: false) {
+      VStack(alignment: .leading, spacing: 12) {
+        content
+        if !status.isEmpty { Text(status).foregroundStyle(Palette.accent).font(.caption) }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+        .toggleStyle(.switch)
+    }
+  }
+  private var tabs: some View {
+    HStack(spacing: 2) {
+      ForEach(PanelPage.allCases, id: \.self) { item in
+        let active = navigation.page == item
+        Button {
+          navigation.page = item
+        } label: {
+          Text(item.rawValue).fontWeight(active ? .semibold : .regular).lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .foregroundStyle(active ? Palette.onAccent : Palette.text)
+            .background(
+              active ? Palette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 7)
+            )
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+      }
+    }.padding(3).background(Palette.soft, in: RoundedRectangle(cornerRadius: 10))
   }
   private func choose(readOnly: Bool = false, _ selected: (Folder) -> Void) {
     let panel = NSOpenPanel()
@@ -217,7 +264,9 @@ struct PreferencesView: View {
       ProgressView(value: min(1, Double(used) / Double(budget)))
       caption(
         "已用 " + sizeText(used) + "，剩余 " + sizeText(max(0, budget - used)) + "。到限时轮换符合条件的已保留照片。")
-      Button("整理已应用原图…") { model.gallery(.originals) }
+      Button("整理已应用原图 ›") {
+        navigation = SettingsNavigation(page: .gallery, gallery: .originals)
+      }
     }.disabled(model.busy || model.migrating).onAppear { model.refreshStorage() }
   }
   private var about: some View {

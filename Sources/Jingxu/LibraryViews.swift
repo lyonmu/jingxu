@@ -28,51 +28,70 @@ struct PhotoDetail: View {
 
 struct TopicsView: View {
   @ObservedObject var model: AppModel
+  let back: () -> Void
   @State private var topics: [Topic]
   @State private var query: String
-  init(model: AppModel) {
+  init(model: AppModel, back: @escaping () -> Void) {
     self.model = model
+    self.back = back
     _topics = State(initialValue: model.prefs.topics)
     _query = State(initialValue: model.prefs.query)
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      TextField("自定义关键词 · 留空使用主题", text: $query).textFieldStyle(.roundedBorder).disabled(
-        !model.prefs.sources.contains(.openverse))
-      Text(
-        model.prefs.sources.contains(.openverse) ? "自定义关键词优先，清空后恢复所选主题。" : "开启 Openverse 后可使用关键词。"
-      ).font(.caption).foregroundStyle(Palette.muted)
-      LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-        ForEach(Array(Topic.allCases.enumerated()), id: \.element) { n, topic in
-          let active = topics.contains(topic)
-          Button {
-            if active { topics.removeAll { $0 == topic } } else { topics.append(topic) }
-          } label: {
-            HStack {
-              Scenery(index: n).frame(width: 80, height: 68).clipShape(
-                RoundedRectangle(cornerRadius: 6))
-              Text(topic.rawValue)
-              Spacer()
-              Image(systemName: active ? "checkmark.circle.fill" : "circle").foregroundStyle(
-                active ? Palette.accent : Palette.muted)
-            }.padding(6).background(Palette.soft, in: RoundedRectangle(cornerRadius: 10))
-          }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
-        }
-      }
-      Spacer()
-      HStack {
-        Spacer()
-        Button("取消") { Windows.shared.close("壁纸主题") }.keyboardShortcut(.cancelAction)
-        Button("应用") {
-          model.configure {
-            $0.topics = topics
-            $0.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let online = model.prefs.sources.contains(.commons) || model.prefs.sources.contains(.openverse)
+    let searchable = model.prefs.sources.contains(.openverse)
+    ScrollView(showsIndicators: false) {
+      VStack(alignment: .leading, spacing: 10) {
+        TextField("自定义关键词 · 留空使用主题", text: $query).textFieldStyle(.roundedBorder)
+          .disabled(!searchable)
+        Group {
+          if !online {
+            Text("请先在「通用」中开启在线图源。")
+          } else if searchable {
+            Text("自定义关键词优先，清空后恢复所选主题。")
+          } else {
+            Text("开启 Openverse 后可使用关键词。")
           }
-          Windows.shared.close("壁纸主题")
-        }.buttonStyle(ActionStyle(primary: true)).keyboardShortcut(.defaultAction).disabled(
-          topics.isEmpty)
-      }
-    }.padding(20)
+        }.font(.caption).foregroundStyle(Palette.muted)
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+          ForEach(Array(Topic.allCases.enumerated()), id: \.element) { n, topic in
+            let active = topics.contains(topic)
+            Button {
+              if active { topics.removeAll { $0 == topic } } else { topics.append(topic) }
+            } label: {
+              VStack(spacing: 0) {
+                Scenery(index: n).frame(height: 64)
+                HStack {
+                  Text(topic.rawValue)
+                  Spacer()
+                  Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(active ? Palette.accent : Palette.muted)
+                }.padding(.horizontal, 10).frame(height: 32)
+              }.background(Palette.soft).clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                  if active {
+                    RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.accent, lineWidth: 1.5)
+                  }
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+          }
+        }.disabled(!online)
+      }.padding(.vertical, 4)
+    }
+    HStack {
+      Text(topics.isEmpty ? "请至少选择一个主题" : "已选 \(topics.count) 个主题")
+        .font(.caption).foregroundStyle(Palette.muted)
+      Spacer()
+      Button("取消", action: back)
+      Button("应用") {
+        model.configure {
+          $0.topics = topics
+          $0.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        back()
+      }.buttonStyle(ActionStyle(primary: true)).keyboardShortcut(.defaultAction)
+        .disabled(!online || topics.isEmpty)
+    }
   }
 }
 
@@ -82,26 +101,20 @@ enum GalleryPage: String, CaseIterable {
   case originals = "已应用原图"
 }
 
-extension AppModel {
-  func gallery(_ page: GalleryPage) {
-    Windows.shared.show("景序图库", size: NSSize(width: 720, height: 510)) {
-      GalleryView(model: self, page: page).id(page)
-    }
-  }
+enum GallerySelection {
+  case photo(Photo)
+  case original(Asset, Photo?)
 }
 
 struct GalleryView: View {
   @ObservedObject var model: AppModel
-  @State var page: GalleryPage
-  @State private var selected: Photo?
-  @State private var chosen: Asset?
-  @State private var image: Data?
+  @Binding var navigation: SettingsNavigation
   private var groups: [(day: Date, entries: [Entry])] {
     let days = Dictionary(grouping: items) { Calendar.current.startOfDay(for: $0.date) }
     return days.keys.sorted(by: >).map { ($0, days[$0] ?? []) }
   }
   private var items: [Entry] {
-    if page == .favorites {
+    if navigation.gallery == .favorites {
       return model.favorites.map {
         Entry(photo: $0.photo, date: $0.date, trigger: "收藏", displays: [])
       }
@@ -115,111 +128,112 @@ struct GalleryView: View {
     }
   }
   var body: some View {
-    VStack(spacing: 16) {
-      Picker("图库", selection: $page) {
-        ForEach(GalleryPage.allCases, id: \.self) { p in Text(p.rawValue).tag(p) }
-      }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 420)
-      HStack(alignment: .top, spacing: 16) {
-        ScrollView {
-          LazyVGrid(columns: [GridItem(.adaptive(minimum: 146), spacing: 12)], spacing: 14) {
-            if page == .originals {
-              ForEach(model.assets) { asset in
+    Picker("图库", selection: $navigation.gallery) {
+      ForEach(GalleryPage.allCases, id: \.self) { p in Text(p.rawValue).tag(p) }
+    }.pickerStyle(.segmented).labelsHidden()
+      .tint(Palette.color(0xA43E59, 0x705392))
+    ScrollView {
+      let originals = navigation.gallery == .originals
+      let sections = originals ? [] : groups
+      if originals ? model.assets.isEmpty : sections.isEmpty {
+        VStack(spacing: 10) {
+          Image(systemName: navigation.gallery == .favorites ? "heart" : "photo.on.rectangle")
+            .font(.title)
+          Text("这里还没有照片")
+        }.foregroundStyle(Palette.muted).padding(.top, 80)
+      }
+      LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
+        if originals {
+          ForEach(model.assets) { asset in
+            Button {
+              let photo = model.history.reversed().lazy.flatMap(\.appliedPhotos).first {
+                $0.digest == asset.id
+              }
+              navigation.selection = .original(asset, photo)
+            } label: {
+              VStack {
+                AsyncThumbnail(model: model, photo: nil, asset: asset)
+                Text(sizeText(asset.size)).font(.caption)
+              }
+            }.buttonStyle(.plain).accessibilityLabel("查看原图 " + String(asset.id.prefix(8)))
+          }
+        } else {
+          ForEach(sections, id: \.day) { group in
+            Section {
+              ForEach(group.entries.indices, id: \.self) { index in
+                let entry = group.entries[index]
                 Button {
-                  chosen = asset
-                  selected = model.history.reversed().lazy.flatMap(\.appliedPhotos).first {
-                    $0.digest == asset.id
-                  }
-                  image = nil
+                  navigation.selection = .photo(entry.photo)
                 } label: {
-                  VStack {
-                    AsyncThumbnail(model: model, photo: nil, asset: asset)
-                    Text(sizeText(asset.size)).font(.caption)
+                  VStack(alignment: .leading, spacing: 5) {
+                    AsyncThumbnail(model: model, photo: entry.photo)
+                    Text(entry.photo.title).lineLimit(1).help(entry.photo.title)
+                    Text(
+                      entry.date.formatted(date: .omitted, time: .shortened) + " · "
+                        + entry.photo.artist
+                    ).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
                   }
-                }.buttonStyle(.plain).accessibilityLabel("查看原图 " + String(asset.id.prefix(8)))
+                }.buttonStyle(.plain)
               }
-            } else {
-              ForEach(groups, id: \.day) { group in
-                Section {
-                  ForEach(group.entries.indices, id: \.self) { index in
-                    let entry = group.entries[index]
-                    Button {
-                      if selected?.id != entry.photo.id { image = nil }
-                      selected = entry.photo
-                    } label: {
-                      VStack(alignment: .leading, spacing: 5) {
-                        AsyncThumbnail(model: model, photo: entry.photo)
-                        Text(entry.photo.title).lineLimit(1)
-                        Text(
-                          entry.date.formatted(date: .omitted, time: .shortened) + " · "
-                            + entry.photo.artist
-                        ).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
-                      }
-                    }.buttonStyle(.plain)
-                  }
-                } header: {
-                  Text(group.day.formatted(date: .abbreviated, time: .omitted)).font(.headline)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-              }
+            } header: {
+              Text(group.day.formatted(date: .abbreviated, time: .omitted)).font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
           }
-          if page == .originals ? model.assets.isEmpty : items.isEmpty {
-            Text("这里还没有照片").foregroundStyle(Palette.muted).padding(.top, 80)
-          }
         }
-        Divider()
-        ScrollView {
-          VStack(alignment: .leading, spacing: 10) {
-            if selected != nil || chosen != nil {
-              if let image {
-                Artwork(data: image).frame(height: 148)
-              } else {
-                Label("暂无本地预览", systemImage: "photo").frame(maxWidth: .infinity, minHeight: 148)
-                  .background(Palette.soft, in: RoundedRectangle(cornerRadius: 10))
-              }
-              if let selected {
-                PhotoDetail(photo: selected)
-                if page != .originals {
-                  HStack {
-                    Button("应用") { model.rotate(selected: selected) }.buttonStyle(
-                      ActionStyle(primary: true)
-                    ).disabled(!model.ready || model.busy)
-                    Button(model.favorites.contains { $0.photo.id == selected.id } ? "取消收藏" : "收藏")
-                    { model.toggleFavorite(selected) }
-                    Button("保存") { model.savePhoto(selected) }
-                  }
-                }
-              }
-              if let asset = chosen {
-                Text("移除原图可能影响其他桌面。正在使用的原图受保护。").font(.caption)
-                Button("移除这张原图") {
-                  if confirm("移除已应用原图？", "其他桌面可能仍在使用该文件。历史与收藏记录将保留。", action: "移除") {
-                    model.remove(asset)
-                    chosen = nil
-                    selected = nil
-                  }
-                }.disabled(!model.canRemove(asset) || model.busy)
-              }
-            } else {
-              Text("选择照片查看详情").foregroundStyle(Palette.muted)
+      }
+      if originals && !model.storageMessage.isEmpty {
+        Text(model.storageMessage).font(.caption)
+      }
+    }.id(navigation.gallery)
+  }
+}
+
+struct GalleryDetail: View {
+  @ObservedObject var model: AppModel
+  let selection: GallerySelection
+  let back: () -> Void
+  @State private var image: Data?
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 10) {
+        if let image {
+          Artwork(data: image).frame(height: 176)
+        } else {
+          Label("暂无本地预览", systemImage: "photo").frame(maxWidth: .infinity, minHeight: 176)
+            .background(Palette.soft, in: RoundedRectangle(cornerRadius: 10))
+        }
+        switch selection {
+        case .photo(let photo):
+          PhotoDetail(photo: photo)
+          HStack {
+            Button("应用") { model.rotate(selected: photo) }.buttonStyle(ActionStyle(primary: true))
+              .disabled(!model.ready || model.busy || model.blocked || model.migrating)
+            Button(model.favorites.contains { $0.photo.id == photo.id } ? "取消收藏" : "收藏") {
+              model.toggleFavorite(photo)
             }
-            Text(page == .originals ? model.storageMessage : model.message).font(.caption)
+            Button("保存") { model.savePhoto(photo) }
           }
-        }.frame(width: 265)
-      }
-    }.padding(18).buttonStyle(ActionStyle())
-      .onChange(of: page) { _ in
-        selected = nil
-        chosen = nil
-        image = nil
-      }
-      .task(id: chosen?.id) { if let chosen { image = try? await model.store.thumbnail(chosen) } }
-      .task(id: selected?.id) {
-        if let selected, page != .originals {
-          let data = await model.thumbnail(selected)
-          if !Task.isCancelled { image = data }
+          Text(model.message).font(.caption)
+        case .original(let asset, let photo):
+          if let photo { PhotoDetail(photo: photo) }
+          Text(sizeText(asset.size))
+          Text("移除原图可能影响其他桌面。正在使用的原图受保护。").font(.caption)
+          Button("移除这张原图") {
+            if confirm("移除已应用原图？", "其他桌面可能仍在使用该文件。历史与收藏记录将保留。", action: "移除") {
+              model.remove(asset)
+              back()
+            }
+          }.disabled(!model.canRemove(asset) || model.busy)
+          Text(model.storageMessage).font(.caption)
         }
       }
+    }.task {
+      switch selection {
+      case .photo(let photo): image = await model.thumbnail(photo)
+      case .original(let asset, _): image = try? await model.store.thumbnail(asset)
+      }
+    }
   }
 }
 

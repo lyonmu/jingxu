@@ -4,7 +4,7 @@ import XCTest
 @testable import Jingxu
 
 final class InterfaceTests: XCTestCase {
-  @MainActor func testPanelAndWindows() throws {
+  @MainActor func testPanelAndSettings() throws {
     _ = NSApplication.shared
     let id = UUID().uuidString
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
@@ -24,7 +24,10 @@ final class InterfaceTests: XCTestCase {
     let entry = Entry(
       photo: first, trigger: "手动", displays: displays, results: ["one": .updated, "two": .updated],
       byDisplay: ["one": first, "two": other])
-    try LibraryStore(root: root).save(entry, key: "current")
+    let library = LibraryStore(root: root)
+    try library.save(entry, key: "current")
+    try library.saveMonth([entry], date: entry.date)
+    try library.save([Favorite(photo: first)], key: "favorites")
     let running = AppModel(defaults: defaults, root: root, displays: displays)
     running.frequency(.m15)
     running.message = "内建视网膜显示器：已提交，系统回读延迟"
@@ -33,19 +36,64 @@ final class InterfaceTests: XCTestCase {
         Panel(model: running), name: "Running", size: NSSize(width: 344, height: 560), mode: mode)
       try render(
         Panel(model: model), name: "Panel", size: NSSize(width: 344, height: 504), mode: mode)
+      let size = NSSize(width: 344, height: 560)
       for page in PanelPage.allCases {
         try render(
-          PreferencesView(model: model, page: page).buttonStyle(ActionStyle()).padding(16),
-          name: page.rawValue, size: NSSize(width: 344, height: 500), mode: mode)
+          Panel(model: model, settingsEntry: SettingsNavigation(page: page)),
+          name: page.rawValue, size: size, mode: mode)
       }
-      try render(
-        TopicsView(model: model), name: "Topics", size: NSSize(width: 520, height: 440), mode: mode)
-      try render(
-        GalleryView(model: model, page: .history), name: "History",
-        size: NSSize(width: 720, height: 510), mode: mode)
+      let asset = Asset(id: "sample", size: 1024, url: root.appendingPathComponent("sample.jpg"))
+      running.assets = [asset]
+      for page in GalleryPage.allCases {
+        var navigation = SettingsNavigation(page: .gallery, gallery: page)
+        try render(
+          Panel(model: running, settingsEntry: navigation), name: page.rawValue, size: size,
+          mode: mode)
+        navigation.selection = page == .originals ? .original(asset, nil) : .photo(first)
+        try render(
+          Panel(model: running, settingsEntry: navigation), name: page.rawValue + "详情", size: size,
+          mode: mode)
+      }
     }
     XCTAssertNil(model.scheduler.next)
     XCTAssertTrue(model.history.isEmpty)
+    model.toggleFavorite(first)
+    try checkGalleryBack(model: model)
+  }
+
+  @MainActor private func checkGalleryBack(model: AppModel) throws {
+    let navigation = SettingsNavigation(page: .gallery, gallery: .favorites)
+    let view = NSHostingView(rootView: Panel(model: model, settingsEntry: navigation).jingxuStyle())
+    let home = NSHostingView(rootView: Panel(model: model).jingxuStyle())
+    let size = view.fittingSize
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered,
+      defer: false)
+    window.contentView = view
+    window.alphaValue = 0
+    window.orderBack(nil)
+    defer { window.orderOut(nil) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    view.layoutSubtreeIfNeeded()
+    func click(x: CGFloat, y: CGFloat) throws {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try XCTUnwrap(
+          NSEvent.mouseEvent(
+            with: type, location: NSPoint(x: x, y: size.height - y), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        window.sendEvent(event)
+      }
+      RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+      view.layoutSubtreeIfNeeded()
+    }
+    try click(x: 90, y: 200)  // 首张收藏
+    try click(x: 40, y: 30)  // 返回列表
+    XCTAssertEqual(view.fittingSize, size)
+    try click(x: 40, y: 30)  // 返回首页
+    XCTAssertEqual(view.fittingSize, home.fittingSize)
+    XCTAssertNil(model.current)
+    XCTAssertNil(model.scheduler.next)
   }
   @MainActor private func render<V: View>(
     _ content: V, name: String, size: NSSize, mode: ColorScheme
